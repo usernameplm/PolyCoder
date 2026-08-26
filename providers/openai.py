@@ -102,6 +102,14 @@ class OpenAIProvider(BaseProvider):
                 # assistant 消息包含工具调用
                 m = {"role": "assistant", "content": text_content or None, "tool_calls": tool_calls}
                 result.append(m)
+            elif image_parts:
+                # 多模态消息（OpenAI 格式）：content 必须是数组，图片块与文字块混排。
+                # ⚠️ 之前这里只发 text_content，image_parts 被静默丢弃——模型收到
+                # "请描述这张图片"的文字却看不到图，只能回复"我是纯文本模型"。
+                multimodal: list[dict] = list(image_parts)
+                if text_content:
+                    multimodal.insert(0, {"type": "text", "text": text_content})
+                result.append({"role": msg.role, "content": multimodal})
             else:
                 result.append({"role": msg.role, "content": text_content})
 
