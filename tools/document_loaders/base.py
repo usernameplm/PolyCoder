@@ -56,13 +56,14 @@ class DocumentChunk:
     下游据此区分处理——例如 image 块要用 image_path 回附图片，table 块要提示"来自表格"。"""
 
     page_title: str = ""
-    """本页的"祖先大标题"（如 PDF 里的 "X8R / Automotive MLCC"）。
-    与 section_title 的区别：section_title 是最近的一个小节标题，翻到下一个小标题就被覆盖；
-    page_title 是页面级上下文，同一页内不被后续小节标题覆盖，翻页才重置（见 15.7.6 说明）。"""
+    """兼容字段：标题栈方案下与 ancestor_title 同值（最高层级祖先标题）。
+    旧语义（"页面级祖先大标题，同页不被小节标题覆盖、翻页重置"）来自已废弃的
+    关键词启发式方案，被树深度标题栈取代（见 15.7.4 说明）。"""
 
     ancestor_title: str = ""
-    """拼进 title_path 的祖先标题（page_title 与 section_title 不同名时才有值）。
-    单独留字段是为了让下游能只取"页面级上下文"而不含小节名。"""
+    """最高层级的祖先标题（标题栈的栈底，栈深度 >= 2 时才有值）。
+    例：title_path 为 "manual > X8R > Capacitance" 时，此字段为 "X8R"，
+    供下游只取"上层上下文"而不含最近小节名。"""
 
     # ── 表格分块元数据（一张大表被按行切成多块时才有意义，对齐 _split_table_html）──
     table_id: str = ""

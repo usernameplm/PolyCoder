@@ -4,12 +4,13 @@ PDF 文档加载器（基于 docling 版面分析）。
 
 处理流程（每个 PDF 生成**多个** DocumentChunk，粒度到"页 / 段 / 表 / 图"）：
 1. 用 docling 的 DocumentConverter 解析 PDF，得到结构化 block 序列
-2. **按文档顺序**遍历 block，边走边维护"当前小节标题 section_title / 页面级祖先标题
-   page_title"（对齐 DDH build_chunks 的做法——docling 给的是扁平 block 流，标题和正文
-   平级出现，只有顺序遍历才能知道某段正文/某张表归属最近哪个标题）：
+2. **按文档顺序**遍历 block，用 iterate_items() 返回的树深度维护**标题栈**，导出完整
+   层级路径 title_path（docling 给的是扁平 block 流，标题和正文平级出现，只有顺序
+   遍历才能知道某段正文/某张表归属最近哪个标题）：
    - 文本 block：按 section 累积，遇到标题/表/图就先落盘，再走 splitter 控长切成多段
-   - 标题 block（SectionHeaderItem）：更新 section_title，命中"大标题"特征则记为本页祖先；
-     标题文本本身也单独成一个小块（利于"查章节名"类问题直接命中）
+   - 标题 block（SectionHeaderItem）：按树深度弹栈/压栈（与 splitter.split_markdown
+     同款逻辑），title_path = 文件名 > 栈底 > ... > 栈顶；标题文本本身也单独成一个小块
+     （利于"查章节名"类问题直接命中）
    - 表格 block（TableItem）：export_to_markdown() 导出 Markdown 表格；整表优先，超长则
      按行切、每片重复标题+表头（见 15.7.6 split_table_md），绝不断行
    - 图片 block（PictureItem）：取渲染图，vision.caption_image() 生成描述，并补"出处"
@@ -44,24 +45,6 @@ import re
 from .base import DocumentChunk
 from .splitter import split_plain, split_table_md
 from .vision import caption_image
-
-
-# 页面级大标题的特征：短文本、无换行，且命中"领域关键词"（介质/汽车级/系列名等）。
-# 这类标题是"祖先标题"——同页后续更细的小节标题（如 "Capacitance Range"）会顶掉它，
-# 导致 X7R/X8R 这种页面级上下文从数据块里丢失，故单独维护 page_title 不被覆盖。
-# 关键词按自己的文档域调整；这里给的是"内部规范/器件手册"常见的一组示例。
-_PAGE_TITLE_HINT = re.compile(
-    r"(MLCC|X7R|X8R|X5R|NP0|Dielectric|Automotive|Commercial|规范|架构|错误码)",
-    re.IGNORECASE,
-)
-
-
-def _is_page_title(text: str) -> bool:
-    """判断一个标题是否是"页面级祖先标题"（短、单行、命中领域关键词）。"""
-    text = text.strip()
-    if not text or len(text) > 60 or "\n" in text:
-        return False
-    return bool(_PAGE_TITLE_HINT.search(text))
 
 
 def _doc_main_entity(all_text: str) -> str:
@@ -123,27 +106,33 @@ class PDFLoader:
             except (AttributeError, IndexError):
                 return 1
 
-        # ── 第 1 遍：按文档顺序遍历 block，维护 section_title / page_title ──────
-        # 为什么要"按顺序"而不再"按页分组后统一处理"：section_title/page_title 是随
-        # block 流推进的状态——只有顺序遍历才能知道某段正文/某张表属于最近哪个标题。
+        # ── 第 1 遍：按文档顺序遍历 block，用 docling 树深度维护标题栈 ──────────
+        # 为什么要"按顺序"而不再"按页分组后统一处理"：标题栈是随 block 流推进的
+        # 状态——只有顺序遍历才能知道某段正文/某张表属于最近哪个标题。
+        # 为什么用树深度做栈，而不再用领域关键词猜"大标题"（旧方案，已废弃）：
+        #   - 关键词正则换文档域就失效（法律/医学文档不含"规范/X7R"这类词）；
+        #   - iterate_items() 本来就返回 (item, 树深度)，层级信息现成；
+        #   - 弹栈只做相对比较（>=），对树深度的绝对值偏移免疫；
+        #   - 最坏退化（深度无区分度，栈里恒一个元素）= 只记最近标题，不会更差。
         # 图片需要调 LLM 描述，先只收集字节 + 落一个占位，第 2 遍再并发填描述，保持原有并发。
-        pending: list[dict] = []                 # 有序的待生成块（含已解析好的 section/page_title）
+        pending: list[dict] = []                 # 有序的待生成块（含已解析好的标题路径）
         pending_images: list[dict] = []          # 指向 pending 里的图片占位，供第 2 遍回填描述
         text_buf: list[str] = []
         buf_page = 1
-        section_title = ""
-        page_title = ""
-        cur_page = None
+        heading_stack: list[tuple[int, str]] = []   # [(树深度, 标题文本)]，栈底=最高层级
+        section_title = ""                          # 最近小节标题（= 栈顶，栈更新时同步）
         all_text_parts: list[str] = []           # 收集全文用于统计主实体（给图片补出身）
 
         def _titles_now() -> tuple[str, str]:
-            """当前生效的 (title_path, ancestor_title)：page_title > section_title 层级拼接。"""
-            ancestor = page_title if page_title and page_title != section_title else ""
-            if ancestor and section_title:
-                tp = f"{title} > {ancestor} > {section_title}"
-            else:
-                tp = f"{title} > {section_title}" if section_title else title
-            return tp, ancestor
+            """当前生效的 (title_path, ancestor_title)，均由标题栈导出。
+
+            title_path = 文件名 > 栈底 > ... > 栈顶（完整层级链，跨页延续——大节
+            跨页时路径不丢，修复了旧方案"翻页重置 page_title"的上下文丢失）；
+            ancestor_title = 栈底（栈深度 >= 2 时才有——单层栈不存在更上层上下文）。
+            """
+            path = " > ".join([title] + [t for _, t in heading_stack])
+            ancestor = heading_stack[0][1] if len(heading_stack) >= 2 else ""
+            return path, ancestor
 
         def flush_text():
             """把攒着的正文按 splitter 控长切成多段，各自落成待生成块。"""
@@ -155,14 +144,11 @@ class PDFLoader:
             tp, ancestor = _titles_now()
             for seg in split_plain(body):
                 pending.append({"kind": "text", "text": seg["text"], "page": buf_page,
-                                "section_title": section_title, "page_title": page_title,
+                                "section_title": section_title,
                                 "ancestor_title": ancestor, "title_path": tp})
 
-        for item, _level in document.iterate_items():
+        for item, level in document.iterate_items():
             page = _page_of(item)
-            if page != cur_page:
-                cur_page = page
-                page_title = ""        # 翻页重置：祖先标题只在本页内生效
 
             if isinstance(item, TableItem):
                 flush_text()
@@ -175,7 +161,7 @@ class PDFLoader:
                 for part in split_table_md(md, title=section_title, table_id=table_id):
                     pending.append({"kind": "table", "text": f"【表格】\n{part['text']}",
                                     "page": page, "section_title": section_title,
-                                    "page_title": page_title, "ancestor_title": ancestor,
+                                    "ancestor_title": ancestor,
                                     "title_path": tp, "table_id": part["table_id"],
                                     "table_part_idx": part["table_part_idx"],
                                     "table_part_count": part["table_part_count"],
@@ -195,7 +181,7 @@ class PDFLoader:
                     continue
                 tp, ancestor = _titles_now()
                 slot = {"kind": "image", "text": "", "page": page,
-                        "section_title": section_title, "page_title": page_title,
+                        "section_title": section_title,
                         "ancestor_title": ancestor, "title_path": tp,
                         "image_path": f"imgs/{path.stem}_img_p{page}_{len(pending_images)}.png",
                         "_img_bytes": img_bytes}
@@ -205,15 +191,20 @@ class PDFLoader:
             elif hasattr(item, "text") and item.text and item.text.strip():
                 text = item.text.strip()
                 all_text_parts.append(text)
-                # SectionHeaderItem 视为标题：切断上文、更新 section_title，标题本身也成块
+                # SectionHeaderItem 视为标题：切断上文、弹栈/压栈，标题本身也成块
                 if type(item).__name__ == "SectionHeaderItem":
                     flush_text()
+                    # 标题栈：与 split_markdown 同款弹栈（同级/更浅弹出，更深直接压入）。
+                    # docling 的 level 是树深度而非"标题级别"，但弹栈只做相对比较，
+                    # 深度的绝对偏移不影响层级路径的正确性；深度无区分度时栈中恒为
+                    # 一个元素，退化为"只记最近标题"，不比旧方案差。
+                    while heading_stack and heading_stack[-1][0] >= level:
+                        heading_stack.pop()
+                    heading_stack.append((level, text))
                     section_title = text
-                    if not page_title and _is_page_title(section_title):
-                        page_title = section_title   # 本页第一个"大标题"记为祖先，不被后续覆盖
                     tp, ancestor = _titles_now()
                     pending.append({"kind": "text", "text": text, "page": page,
-                                    "section_title": section_title, "page_title": page_title,
+                                    "section_title": section_title,
                                     "ancestor_title": ancestor, "title_path": tp})
                 else:
                     buf_page = page
@@ -251,7 +242,7 @@ class PDFLoader:
                 title_path=p["title_path"],
                 chunk_index=i,
                 chunk_type=p["kind"],
-                page_title=p["page_title"],
+                page_title=p["ancestor_title"],      # 兼容字段：与 ancestor_title 同值（语义见 base.py）
                 ancestor_title=p["ancestor_title"],
                 table_id=p.get("table_id", ""),
                 table_part_idx=p.get("table_part_idx", 0),
