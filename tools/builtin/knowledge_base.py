@@ -212,10 +212,21 @@ class KnowledgeBaseTool(BaseTool):
               f"（{_EMBED_MODEL_NAME}，{_EMBED_DIM} 维）+ BM25 稀疏索引")
 
     async def reload(self):
-        """重新加载知识库并重建向量索引（热更新，不重启服务）。"""
-        self._docs.clear()
-        self._loaded = False
-        await self.ensure_loaded()
+        """重新加载知识库并重建向量索引（热更新，不重启服务）。
+
+        ⚠️ 整个流程必须放进 _load_lock：早期版本的 clear() 在锁外执行，
+        当预热/前一次加载正在进行时（await 图片描述让出控制权的间隙），
+        reload 的 clear 会清掉那次加载已 extend 的中间状态、随后又被
+        double-check 拦下自己不干活——最终只剩 gather 之后才 extend 的块，
+        之前的文本块全部无声消失。锁内整体串行后，reload 与 ensure_loaded
+        互斥，不再交错破坏对方的中间状态。
+        """
+        async with self._load_lock:
+            self._docs.clear()
+            self._loaded = False
+            await self._load_all()
+            await asyncio.to_thread(self._build_index)
+            self._loaded = True
 
     @property
     def name(self) -> str:
