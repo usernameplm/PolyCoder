@@ -81,11 +81,22 @@ async def caption_image(image_bytes: bytes, media_type: str = "image/jpeg") -> s
         response = await provider.chat(
             messages=messages,
             system=_CAPTION_SYSTEM,
-            max_tokens=512,
+            # ⚠️ 推理型视觉模型（如 MiMo）先写思维链（reasoning）再写正文：
+            # max_tokens=512 实测会把全部预算耗在思维链上（finish_reason=length、
+            # content 为空、reasoning_content 有 1374 字符），正文一个字都不剩，
+            # 下游静默丢图。2048 给 reasoning + 正文都留足空间。
+            max_tokens=2048,
         )
         for block in response.content:
             if isinstance(block, TextBlock):
-                return block.text.strip()
+                text = block.text.strip()
+                if text:
+                    return text
+                continue
+        # 走到这里 = 调用成功但正文为空（推理模型把 token 耗尽在思维链上是主因之一）。
+        # 这不是网络异常不会走 except，必须显式留痕，否则图片会无日志静默丢失。
+        print("  [Vision] 模型未返回正文内容（疑似推理思维链耗尽 max_tokens），"
+              f"本次描述为空，model={provider.model_name}")
     except Exception as e:
         print(f"  [Vision] 图片描述失败：{e}")
 
