@@ -8,7 +8,7 @@
 由 LLM 在循环中用 get_skill_guide 按需加载（和团队规范 Skill 同一套机制）。
 """
 from .base import SubAgent
-from tools.builtin.knowledge_base import KnowledgeBaseTool
+from tools.builtin.knowledge_base import KnowledgeBaseTool, get_kb_tool
 from core.config import settings
 
 
@@ -21,15 +21,21 @@ class KnowledgeAgent(SubAgent):
         # 默认读 settings.qdrant_url（.env / .env.docker 里配的），本地是 localhost、
         # Docker 部署是服务名 qdrant——和 tools/registry.py 注册工具时的口径一致。
         self._kb_dir = kb_dir
-        # ⚠️ 关键：工具实例只建一次并缓存。
+        # ⚠️ 关键：工具实例只建一次并缓存 + 默认配置下与 registry 共享全局单例。
         # 如果把 tools 写成每次访问都 new 一个 KnowledgeBaseTool，
         # SubAgent.run() 的工具循环里会多次读 .tools，于是反复新建工具、
         # 重连 Qdrant、从头 _load_all()+_build_index()（重编码全部 chunk、recreate 清库），
         # 懒加载缓存完全失效。放到 __init__ 里建一次即可。
-        self._kb_tool = KnowledgeBaseTool(
-            kb_dir=kb_dir,
-            qdrant_url=qdrant_url or settings.qdrant_url,
-        )
+        # 再者，registry.py 注册的实例和这里的实例必须是同一个（get_kb_tool()），
+        # 否则 POST /kb/reload 热更新只能刷新其中一个，另一个还用旧索引检索。
+        # 只有注入了自定义 kb_dir / qdrant_url（测试、demo）时才单独 new。
+        if kb_dir == "knowledge_base" and qdrant_url is None:
+            self._kb_tool = get_kb_tool()
+        else:
+            self._kb_tool = KnowledgeBaseTool(
+                kb_dir=kb_dir,
+                qdrant_url=qdrant_url or settings.qdrant_url,
+            )
 
     @property
     def name(self) -> str:

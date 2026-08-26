@@ -96,6 +96,10 @@ class KnowledgeBaseTool(BaseTool):
         self._docs: list[DocumentChunk] = []
         self._bm25: BM25Okapi | None = None   # 稀疏索引，_build_index 时现建
         self._loaded = False
+        # 构建互斥锁：后台预热（服务启动时）与首次用户调用并发触发 ensure_loaded 时，
+        # 后来的在锁上排队等先来的构建完成，而不是并发重复构建——重复跑会互相
+        # recreate Qdrant 集合、清掉对方刚写入的数据。_loaded=True 走锁外快路径，零开销。
+        self._load_lock = asyncio.Lock()
 
         self._text_loader = TextLoader()
         self._pdf_loader = PDFLoader()
@@ -109,10 +113,19 @@ class KnowledgeBaseTool(BaseTool):
             self._qdrant = QdrantClient(url=qdrant_url)
 
     async def ensure_loaded(self):
-        """延迟加载：第一次被调用时触发文档加载 + 建两路索引（向量+BM25），之后直接返回。"""
-        if not self._loaded:
+        """延迟加载：第一次被调用时触发文档加载 + 建两路索引（向量+BM25），之后直接返回。
+
+        加锁 + double-check：后台预热任务和用户首次调用可能并发到这里，先到的构建、
+        后到的排队（醒来后 _loaded 已 True 直接返回）。_build_index 是 CPU 密集的
+        同步操作（全量 embedding），放线程池跑，避免阻塞事件循环卡住所有请求。
+        """
+        if self._loaded:
+            return
+        async with self._load_lock:
+            if self._loaded:
+                return
             await self._load_all()
-            self._build_index()
+            await asyncio.to_thread(self._build_index)
             self._loaded = True
 
     async def _load_all(self):
@@ -329,3 +342,24 @@ class KnowledgeBaseTool(BaseTool):
             "total_docs": len(self._docs),
             "results": results,
         }, ensure_ascii=False, indent=2)
+
+
+# ── 全局单例 ─────────────────────────────────────────────────────────────────
+
+_kb_tool_instance: KnowledgeBaseTool | None = None
+
+
+def get_kb_tool() -> KnowledgeBaseTool:
+    """默认配置的全局单例：registry 注册 / KnowledgeAgent / POST /kb/reload 共用。
+
+    为什么要单例：懒加载缓存（_docs / _bm25 / _loaded）都在实例上。若 registry
+    和 knowledge_agent 各 new 一个，reload 端点只能刷新其中一个——另一个还拿着
+    旧 _docs 和旧 BM25，检索结果与 Qdrant 里的新索引不一致。
+    需要自定义 kb_dir / qdrant_url 的测试、demo（如 demo_kb.py 的 :memory: 模式）
+    仍直接 new KnowledgeBaseTool(...)，不走本工厂。
+    """
+    global _kb_tool_instance
+    if _kb_tool_instance is None:
+        from core.config import settings
+        _kb_tool_instance = KnowledgeBaseTool(qdrant_url=settings.qdrant_url)
+    return _kb_tool_instance

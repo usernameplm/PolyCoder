@@ -21,6 +21,8 @@ services:
     volumes:
       - ./sessions:/app/sessions    # 把会话文件映射到主机，重建容器不丢失
       - ./workspace:/app/workspace  # 工作目录（WORKSPACE）映射到主机，工具产出不丢失
+      # 知识库源文档映射到主机：加/改文档后调 POST /kb/reload 热更新即可生效，无需重 build 镜像
+      - ./knowledge_base:/app/knowledge_base
 
   # ── Qdrant 向量库（RAG 知识库的稠密召回存储）───────────────────────
   qdrant:

@@ -37,6 +37,7 @@ from coordinator.agent import CoordinatorAgent, clear_session
 from observability.logging import logger, setup_logging
 from observability.tracing import setup_tracing
 from core.config import settings
+from tools.builtin.knowledge_base import get_kb_tool
 
 from typing import Any
 
@@ -110,6 +111,27 @@ _swarm_agent_tasks: list[asyncio.Task] = []
 _redis_client = create_redis_client()
 _swarm_save_task: asyncio.Task | None = None
 
+# 知识库重建互斥锁：POST /kb/reload 全量重建耗时较长，防止并发触发重复重建
+_kb_reload_lock = asyncio.Lock()
+
+# 知识库后台预热任务（lifespan 里启动，持有引用防止 Task 被 GC 回收）
+_kb_warmup_task: asyncio.Task | None = None
+
+
+async def _warmup_kb():
+    """启动时后台预热知识库索引：不等第一次调用，服务一起来就开始构建。
+
+    与用户首次调用共享 KnowledgeBaseTool.ensure_loaded 的锁：预热进行中若有
+    检索请求，请求会在锁上等预热完成（而不是触发第二次构建）。
+    失败只记日志、不影响服务启动——大不了退回懒加载语义，首次调用时再构建。
+    """
+    try:
+        kb = get_kb_tool()
+        await kb.ensure_loaded()
+        logger.info("kb_warmup_done", doc_count=len(kb._docs))
+    except Exception as e:
+        logger.warning("kb_warmup_failed", error=str(e))
+
 
 async def periodic_save(blackboard: Blackboard, redis_client, interval: float = 5.0):
     """后台循环：每隔 interval 秒把白板状态备份到 Redis，直到被取消。"""
@@ -130,7 +152,7 @@ async def periodic_save(blackboard: Blackboard, redis_client, interval: float = 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _swarm_save_task
+    global _swarm_save_task, _kb_warmup_task
 
     setup_logging()
     setup_tracing(service_name="my-agent", otlp_endpoint=settings.otel_exporter_otlp_endpoint or None)
@@ -159,7 +181,12 @@ async def lifespan(app: FastAPI):
     # 3. 后台定期备份，不阻塞主流程
     _swarm_save_task = asyncio.create_task(periodic_save(_blackboard, _redis_client))
 
-    # 4. 启动飞书 WebSocket（配置了 App ID/Secret 才启动），在后台任务里运行，不阻塞主服务
+    # 4. 知识库后台预热：不等第一次调用就开始构建索引（扫描文档 + embedding + BM25），
+    #    首次提问大概率已就绪；预热期间进来的检索请求会在 ensure_loaded 的锁上等待，
+    #    不会触发重复构建。失败不影响服务（退回懒加载语义）。
+    _kb_warmup_task = asyncio.create_task(_warmup_kb())
+
+    # 5. 启动飞书 WebSocket（配置了 App ID/Secret 才启动），在后台任务里运行，不阻塞主服务
     feishu_task = None
     if settings.feishu_app_id and settings.feishu_app_secret:
         from feishu.ws_manager import FeishuWSManager
@@ -169,7 +196,14 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # 5. 收尾：停飞书、停 Agent、停后台备份任务、退出前再存一次、关闭连接
+    # 6. 收尾：停预热、停飞书、停 Agent、停后台备份任务、退出前再存一次、关闭连接
+    if _kb_warmup_task:
+        _kb_warmup_task.cancel()
+        try:
+            await _kb_warmup_task
+        except asyncio.CancelledError:
+            pass
+
     if feishu_task:
         feishu_task.cancel()
         try:
@@ -325,6 +359,38 @@ async def clear_session_endpoint(req: ClearSessionRequest) -> dict:
     """
     await clear_session(req.session_id)
     return {"session_id": req.session_id, "cleared": True}
+
+
+@app.post("/kb/reload")
+async def reload_kb_endpoint() -> dict:
+    """
+    重建知识库索引（热更新，不重启服务）：重新扫描 knowledge_base/ 目录 →
+    重载文档 → 重建 Qdrant 向量索引 + BM25 稀疏索引。
+
+    使用场景：往 knowledge_base/ 目录增删改文档后调用。Docker 部署下该目录
+    已挂载到主机（docker-compose.yml 的 agent volumes），改完文件调这个端点
+    即可生效，无需重新 build 镜像。
+
+    注意：重建耗时与文档量成正比（PDF 解析 + 全量 embedding），期间并发检索
+    拿到的可能是旧索引；重建中重复调用会直接返回 busy，不会排队重复重建。
+
+    测试：curl -X POST http://localhost:8002/kb/reload
+    """
+    if _kb_reload_lock.locked():
+        return {"status": "busy", "detail": "知识库重建正在进行中，请稍后再试"}
+
+    async with _kb_reload_lock:
+        start = time.time()
+        log = logger.bind()
+        try:
+            kb = get_kb_tool()
+            await kb.reload()
+            elapsed = round(time.time() - start, 1)
+            log.info("kb_reload_done", elapsed_s=elapsed, doc_count=len(kb._docs))
+            return {"status": "ok", "elapsed_s": elapsed, "doc_count": len(kb._docs)}
+        except Exception as e:
+            log.error("kb_reload_error", error=str(e))
+            raise HTTPException(status_code=500, detail=f"知识库重建失败：{e}")
 
 
 @app.post("/swarm/ask", response_model=SwarmAskResponse)

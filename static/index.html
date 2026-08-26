@@ -42,6 +42,7 @@
         #btn-ask { background: #007aff; color: #fff; }
         #btn-stream { background: #34c759; color: #fff; }
         #btn-clear { background: #e0e0e0; color: #333; }
+        #btn-kb-reload { background: #5856d6; color: #fff; }
         button:disabled { opacity: 0.5; cursor: not-allowed; }
         #loading-indicator { display: none; text-align: center; color: #999; font-size: 13px; padding: 8px; }
         #loading-indicator.active { display: block; }
@@ -101,6 +102,7 @@
         <textarea id="input" rows="1" placeholder="输入你的问题..."></textarea>
         <button id="btn-ask" onclick="ask(false)">Ask</button>
         <button id="btn-stream" onclick="ask(true)">Stream</button>
+        <button id="btn-kb-reload" onclick="reloadKB()" title="往 knowledge_base/ 目录增删文档后点这里，热更新索引，无需重启服务">重建知识库</button>
         <button id="btn-clear" onclick="clearChat()">清空</button>
     </div>
 
@@ -303,6 +305,33 @@
             } catch (e) {
                 console.warn('清除服务端会话失败：', e.message);
             }
+        }
+
+        // 重建知识库：往 knowledge_base/ 目录增删文档后调用 POST /kb/reload 热更新索引。
+        // 全量重建（PDF 解析 + embedding）耗时可能较长，期间按钮保持禁用防重复触发。
+        async function reloadKB() {
+            const btn = document.getElementById('btn-kb-reload');
+            btn.disabled = true;
+            btn.textContent = '重建中...';
+            try {
+                const resp = await fetch(BASE + '/kb/reload', { method: 'POST' });
+                const data = await resp.json();
+                if (resp.ok && data.status === 'ok') {
+                    btn.textContent = '完成 ' + data.elapsed_s + 's';
+                } else if (data.status === 'busy') {
+                    btn.textContent = '进行中';
+                } else {
+                    btn.textContent = '失败';
+                    alert('知识库重建失败：' + (data.detail || JSON.stringify(data)));
+                }
+            } catch (e) {
+                btn.textContent = '失败';
+                alert('请求失败：' + e.message);
+            }
+            setTimeout(() => {
+                btn.disabled = false;
+                btn.textContent = '重建知识库';
+            }, 2000);
         }
 
         // ── Swarm 模式 ──────────────────────────────────────────────

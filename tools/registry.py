@@ -47,15 +47,16 @@ class ToolRegistry:
         """
         registry = cls()
 
-        from tools.builtin.knowledge_base import KnowledgeBaseTool
+        from tools.builtin.knowledge_base import get_kb_tool
         from tools.builtin.list_dir import ListDirTool
         from tools.builtin.read_file import ReadFileTool
         from tools.builtin.search_code import SearchCodeTool
         from tools.builtin.run_python import RunPythonTool
         from tools.builtin.write_file import WriteFileTool
-        from core.config import settings
 
-        registry.register(KnowledgeBaseTool(qdrant_url=settings.qdrant_url))
+        # 走全局单例：与 KnowledgeAgent、POST /kb/reload 端点共用同一实例，
+        # 知识库热更新一处生效全局（见 knowledge_base.get_kb_tool 的说明）。
+        registry.register(get_kb_tool())
         registry.register(ListDirTool())
         registry.register(ReadFileTool())
         registry.register(SearchCodeTool())
