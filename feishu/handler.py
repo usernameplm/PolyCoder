@@ -9,6 +9,7 @@
 """
 import asyncio
 import json
+import time
 from .client import FeishuClient
 from coordinator.agent import CoordinatorAgent, clear_session   # 传 session_id 就是带记忆的调用
 from observability.logging import logger
@@ -51,8 +52,18 @@ class MessageHandler:
             receive_id_type = "chat_id"
             session_key = f"feishu_group:{chat_id}:{sender_id}"
 
-        # 提取文本内容
+        # 文件/图片消息：直接入库知识库，不走对话流程，也不参与 latest-wins 防抖——
+        # 意图识别在协议层完成（msg_type 是确定性信号，"发文件"这个动作本身就是命令），
+        # LLM 全程不参与判断。校验/写盘/重建索引都在 kb_ingest 内核里。
         msg_type = message.get("message_type", "")
+        if msg_type in ("file", "image"):
+            await self._ingest_file_message(
+                message_id, msg_type, message.get("content", ""),
+                receive_id, receive_id_type,
+            )
+            return
+
+        # 提取文本内容
         text = ""
         try:
             content = json.loads(message.get("content", "{}"))
@@ -78,6 +89,67 @@ class MessageHandler:
         self._pending[session_key] = asyncio.create_task(
             self._debounced_process(session_key, receive_id, receive_id_type, message_id, text)
         )
+
+    @staticmethod
+    def _image_ext(data: bytes) -> str:
+        """按文件头魔数判断图片真实格式（image_key 下载下来的图不一定是 png，
+        扩展名与内容不符会影响 ImageLoader 的 media_type 判断）。"""
+        if data[:3] == b"\xff\xd8\xff":
+            return ".jpg"
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return ".png"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return ".webp"
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            return ".gif"
+        return ".png"   # 兜底：未知魔数按 png 处理
+
+    async def _ingest_file_message(self, message_id: str, msg_type: str,
+                                   raw_content: str,
+                                   receive_id: str, receive_id_type: str):
+        """飞书文件/图片消息 → 下载 → 入库知识库 → 回执。
+
+        复用 core.kb_ingest.ingest_document（白名单校验/写盘/触发重建全在同一内核），
+        与网页端 POST /kb/upload 行为完全一致。
+        """
+        from core.kb_ingest import ingest_document
+
+        async def reply(text: str):
+            await self.client.send_text(receive_id, text, receive_id_type)
+
+        try:
+            content = json.loads(raw_content or "{}")
+            if msg_type == "file":
+                file_key = content.get("file_key", "")
+                filename = content.get("file_name", "")
+            else:  # image 消息没有文件名，按时间戳 + 真实魔数命名
+                file_key = content.get("image_key", "")
+                filename = ""   # 下载后根据魔数补扩展名
+            if not file_key:
+                await reply("收到文件但解析不到 file_key，入库失败。")
+                return
+
+            data = await self.client.download_resource(
+                message_id, file_key, resource_type=msg_type,
+            )
+            if not filename:
+                filename = f"feishu_img_{int(time.time())}{self._image_ext(data)}"
+
+            result = await ingest_document(data, filename)
+            extra = "（覆盖了同名旧文件）" if result["overwritten"] else ""
+            await reply(
+                f"已入库：{result['filename']}{extra}，"
+                f"知识库共 {result['doc_count']} 个文档块，可以直接提问。"
+            )
+            logger.info("kb_ingest_from_feishu", filename=result["filename"],
+                        doc_count=result["doc_count"])
+        except ValueError as e:
+            # kb_ingest 的白名单/大小校验拒收（消息可直接展示给用户）
+            await reply(f"拒收：{e}")
+        except Exception as e:
+            # 常见原因：应用缺少 im:resource 权限（开放平台后台开启后重试）
+            await reply(f"入库失败：{e}")
+            logger.warning("kb_ingest_from_feishu_failed", error=str(e))
 
     async def _debounced_process(self, session_key, receive_id, receive_id_type, message_id, text):
         """先等一个防抖窗口，窗口内若被新消息取消就直接退出，否则真正处理。"""

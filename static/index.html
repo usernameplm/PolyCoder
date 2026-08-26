@@ -43,6 +43,7 @@
         #btn-stream { background: #34c759; color: #fff; }
         #btn-clear { background: #e0e0e0; color: #333; }
         #btn-kb-reload { background: #5856d6; color: #fff; }
+        #btn-kb-upload { background: #ff9500; color: #fff; }
         button:disabled { opacity: 0.5; cursor: not-allowed; }
         #loading-indicator { display: none; text-align: center; color: #999; font-size: 13px; padding: 8px; }
         #loading-indicator.active { display: block; }
@@ -102,6 +103,11 @@
         <textarea id="input" rows="1" placeholder="输入你的问题..."></textarea>
         <button id="btn-ask" onclick="ask(false)">Ask</button>
         <button id="btn-stream" onclick="ask(true)">Stream</button>
+        <input type="file" id="kb-file-input" multiple
+               accept=".pdf,.md,.txt,.jpg,.jpeg,.png,.webp,.gif" style="display:none"
+               onchange="uploadKBFiles(this)">
+        <button id="btn-kb-upload" onclick="document.getElementById('kb-file-input').click()"
+                title="上传文档到知识库（支持 PDF/Markdown/文本/图片，可多选），入库后自动重建索引">上传文档</button>
         <button id="btn-kb-reload" onclick="reloadKB()" title="往 knowledge_base/ 目录增删文档后点这里，热更新索引，无需重启服务">重建知识库</button>
         <button id="btn-clear" onclick="clearChat()">清空</button>
     </div>
@@ -305,6 +311,37 @@
             } catch (e) {
                 console.warn('清除服务端会话失败：', e.message);
             }
+        }
+
+        // 上传文档到知识库：选文件 → POST /kb/upload（multipart，可多选）→ 服务端
+        // 校验白名单/大小 → 写盘 → 自动重建索引。上传即入库，不经过对话和 LLM。
+        async function uploadKBFiles(input) {
+            const files = input.files;
+            if (!files || files.length === 0) return;
+            const btn = document.getElementById('btn-kb-upload');
+            btn.disabled = true;
+            btn.textContent = '上传中...';
+            const formData = new FormData();
+            for (const f of files) formData.append('files', f);
+            try {
+                const resp = await fetch(BASE + '/kb/upload', { method: 'POST', body: formData });
+                const data = await resp.json();
+                if (resp.ok && data.status === 'ok') {
+                    const names = data.results.map(r => r.filename).join('、');
+                    const docCount = data.results[0] ? data.results[0].doc_count : '?';
+                    btn.textContent = '已入库 ' + data.results.length + ' 个';
+                    addMsg('assistant', '已入库：' + names +
+                        '（知识库共 ' + docCount + ' 个文档块），可以直接提问了。');
+                } else {
+                    btn.textContent = '失败';
+                    alert('上传失败：' + (data.detail || JSON.stringify(data)));
+                }
+            } catch (e) {
+                btn.textContent = '失败';
+                alert('请求失败：' + e.message);
+            }
+            setTimeout(() => { btn.disabled = false; btn.textContent = '上传文档'; }, 2000);
+            input.value = '';   // 清空选择，允许再次上传同名文件
         }
 
         // 重建知识库：往 knowledge_base/ 目录增删文档后调用 POST /kb/reload 热更新索引。

@@ -125,7 +125,35 @@ class FeishuClient:
                 f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}/reactions/{reaction_id}",
                 headers=await self._headers(),
             )
-        data = resp.json()
-        if data.get("code") != 0:
-            raise RuntimeError(f"remove_reaction 失败：code={data.get('code')} msg={data.get('msg')}")
-        return data.get("data", {})
+            data = resp.json()
+            if data.get("code") != 0:
+                raise RuntimeError(f"remove_reaction 失败：code={data.get('code')} msg={data.get('msg')}")
+            return data.get("data", {})
+
+    async def download_resource(self, message_id: str, file_key: str,
+                                resource_type: str = "file") -> bytes:
+        """
+        下载消息里的文件/图片资源（知识库入库用）。
+
+        对应飞书 API：GET /open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=…
+        resource_type：文件传 "file"，图片传 "image"（恰好等于消息的 msg_type）。
+
+        权限要求：应用需具备 im:resource（获取消息中的资源文件）权限；
+        缺权限时飞书返回 JSON 错误体，这里抛 RuntimeError 携带错误码便于排查。
+
+        返回：文件的二进制内容（成功时飞书返回的是二进制流，不是 JSON）。
+        """
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}/resources/{file_key}",
+                params={"type": resource_type},
+                headers=await self._headers(),
+            )
+        # 成功 → 二进制流（content-type 非JSON）；失败 → JSON 错误体
+        if "application/json" in resp.headers.get("content-type", ""):
+            data = resp.json()
+            raise RuntimeError(
+                f"download_resource 失败：code={data.get('code')} msg={data.get('msg')}"
+                f"（若 code=230002 等，通常是应用缺少 im:resource 权限）"
+            )
+        return resp.content

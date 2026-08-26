@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel, Field
@@ -38,6 +38,11 @@ from observability.logging import logger, setup_logging
 from observability.tracing import setup_tracing
 from core.config import settings
 from tools.builtin.knowledge_base import get_kb_tool
+from core.kb_ingest import (
+    kb_ingest_lock as _kb_reload_lock,   # 入库互斥锁（/kb/reload、/kb/upload、飞书入库共用）
+    validate_kb_file,
+    save_kb_file,
+)
 
 from typing import Any
 
@@ -111,8 +116,8 @@ _swarm_agent_tasks: list[asyncio.Task] = []
 _redis_client = create_redis_client()
 _swarm_save_task: asyncio.Task | None = None
 
-# 知识库重建互斥锁：POST /kb/reload 全量重建耗时较长，防止并发触发重复重建
-_kb_reload_lock = asyncio.Lock()
+# 知识库重建互斥锁已移至 core/kb_ingest.py（kb_ingest_lock，本文件以 _kb_reload_lock
+# 别名引用）：上传入库、reload、飞书文件消息共用同一把锁，"写盘+重建"整体串行
 
 # 知识库后台预热任务（lifespan 里启动，持有引用防止 Task 被 GC 回收）
 _kb_warmup_task: asyncio.Task | None = None
@@ -391,6 +396,47 @@ async def reload_kb_endpoint() -> dict:
         except Exception as e:
             log.error("kb_reload_error", error=str(e))
             raise HTTPException(status_code=500, detail=f"知识库重建失败：{e}")
+
+
+@app.post("/kb/upload")
+async def upload_kb_doc(files: list[UploadFile] = File(...)) -> dict:
+    """
+    上传文档到知识库（multipart/form-data，支持一次多选），入库后自动重建索引。
+
+    请求：form-data，字段名 files（可重复多个）
+    响应：{"status": "ok", "results": [{"filename", "overwritten", "doc_count"}, ...]}
+
+    处理流程：全部文件先校验（扩展名白名单/大小），任何文件不合法整批拒收；
+    全部通过后写盘，最后只触发一次全量重建（与 /kb/reload、飞书文件消息
+    共享入库互斥锁，串行化避免漏文件竞态）。重建耗时与文档量成正比
+    （含 PDF 解析与图片视觉描述）。
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="未收到任何文件")
+
+    async with _kb_reload_lock:
+        # 1. 先整批校验（不写盘）：任何一个文件不合法，整批拒收，目录保持原状
+        checked: list[tuple[bytes, str, bool]] = []
+        try:
+            for f in files:
+                content = await f.read()
+                safe_name, overwritten = validate_kb_file(content, f.filename or "")
+                checked.append((content, safe_name, overwritten))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        # 2. 全部写盘
+        for content, safe_name, _ in checked:
+            save_kb_file(content, safe_name)
+
+        # 3. 只重建一次（覆盖本批全部新文件）
+        kb = get_kb_tool()
+        await kb.reload()
+
+        results = [{"filename": name, "overwritten": overwritten,
+                    "doc_count": len(kb._docs)}
+                   for _, name, overwritten in checked]
+        return {"status": "ok", "results": results}
 
 
 @app.post("/swarm/ask", response_model=SwarmAskResponse)
