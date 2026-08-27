@@ -54,5 +54,12 @@ class Settings(BaseSettings):
     # 当模型名不在 OpenAIProvider 的启发式列表里，但实际支持视觉时，用这个显式声明。
     vision_capable: bool = False
 
+    # 重排（Cross-Encoder 精排）：RRF 融合后对 top 候选逐对打分的模型与未命中阈值。
+    # rerank_min_score 是 sigmoid 后的 0~1 相关性分数，低于此值的候选判为不相关；
+    # 全部候选低于阈值时 search_knowledge_base 返回 found=false（无关查询真拒答）。
+    # 阈值初值 0.3，需按知识库实际数据校准（见《RAG重排改造实施计划》第五节）。
+    rerank_model: str = "BAAI/bge-reranker-base"
+    rerank_min_score: float = 0.3
+
 # 全局单例——所有模块都 from core.config import settings 来使用
 settings = Settings()

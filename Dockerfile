@@ -38,6 +38,13 @@ COPY . .
 # 把项目本身也装进环境（此时代码已就位）
 RUN uv sync --frozen --no-dev
 
+# 预下载模型权重进镜像层（层缓存，容器重建不重复下载；改 RERANK_MODEL 需同步改这里）
+# - bge-small-zh-v1.5（~100MB）：embedding 召回
+# - bge-reranker-base（~1.1GB）：Cross-Encoder 精排
+RUN uv run python -c "from sentence_transformers import SentenceTransformer, CrossEncoder; \
+    SentenceTransformer('BAAI/bge-small-zh-v1.5'); \
+    CrossEncoder('BAAI/bge-reranker-base')"
+
 # 暴露服务端口（声明意图，实际映射在 docker-compose.yml 里）
 EXPOSE 8002
 

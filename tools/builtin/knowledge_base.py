@@ -1,24 +1,30 @@
 # tools/builtin/knowledge_base.py
 """
-多模态本地知识库检索工具（BM25 + 向量 双路召回 + RRF 融合版）。
+多模态本地知识库检索工具（BM25 + 向量双路召回 + RRF 融合 + Cross-Encoder 重排）。
 
 支持三种文件格式：
   .txt / .md  → TextLoader（切成多个语义 chunk）
   .pdf        → PDFLoader（docling 解析文本/表格/图片 block，表格转 Markdown + 并发调用视觉 LLM 描述图片）
   .jpg .png 等 → ImageLoader（调用视觉 LLM 描述整张图片）
 
-检索算法：BM25（稀疏/字面）+ Embedding 向量（稠密/语义）双路召回，再用 RRF 融合排序。
-  - 稠密：sentence-transformers 加载 bge-small-zh-v1.5 编码成 512 维向量，存 Qdrant（cosine）；
-  - 稀疏：rank-bm25 用全部 chunk 语料在进程内现建 BM25 索引，擅长精确术语/型号/错误码；
-  - 融合：两路各取 topn，按"名次"做 Reciprocal Rank Fusion（k=60），得到 rrf_score 重排。
-  为什么要两路融合：向量懂语义但对罕见精确 token 弱，BM25 擅长精确匹配但不懂同义，
-  RRF 只看名次、无需归一化两套不可比的分数，是混合检索的事实标准（对齐 DDH-main-agent）。
+检索算法——三层漏斗（业界两阶段检索的标准架构）：
+  1. 双路召回（各取 top 30，便宜且可索引）：
+     - 稠密：bge-small-zh-v1.5 编码 512 维向量存 Qdrant（cosine），懂语义；
+     - 稀疏：rank-bm25 进程内索引，擅长精确术语/型号/错误码；
+  2. RRF 融合（取 top 20）：按"名次"做 Reciprocal Rank Fusion（k=60）——
+     双路共识优先，天然消除 cosine 与 BM25 量纲不可比的问题；
+  3. Cross-Encoder 重排（bge-reranker）：query 与文档拼接联合编码，attention 层
+     词级交互，输出 sigmoid 后 0~1 的相关性分数——精度最高但无法预计算，只对少量
+     候选精排。rerank_score 是最终排序依据与未命中判定（全部候选低于 RERANK_MIN_SCORE
+     则 found=false，无关查询真拒答——RRF 名次分做不了绝对判断，这一层可以）。
 
-为什么是 bge-small-zh-v1.5 + Qdrant + rank-bm25：
+为什么是 bge-small-zh-v1.5 + Qdrant + rank-bm25 + bge-reranker：
   - bge-small-zh-v1.5：BAAI 开源、中文效果强、仅 ~100MB，CPU 就能跑，完全免费、离线、数据不出本地；
   - Qdrant：专用向量库，Docker 一键启动，原生支持 cosine 距离 / HNSW 索引 / 元数据过滤；
   - rank-bm25：纯 Python、零外部服务，索引进程内现建，几万块以内毫秒级；
-  - 三者都无需 API Key，和项目"本地 + Docker 部署"的调性一致。
+  - bge-reranker-base：与 bge embedding 同一家（BAAI），中文精排效果好，CPU 可跑
+    （20 个候选约 0.5~1s），CrossEncoder 加载即用、无需新增依赖；
+  - 四者都无需 API Key，和项目"本地 + Docker 部署"的调性一致。
 """
 
 import asyncio
@@ -26,10 +32,12 @@ import json
 import re
 from pathlib import Path
 
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import CrossEncoder, SentenceTransformer
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, VectorParams, PointStruct
 from rank_bm25 import BM25Okapi
+
+import torch
 
 from tools.base import BaseTool
 from tools.document_loaders.base import DocumentChunk
@@ -45,6 +53,11 @@ _EMBED_MODEL_NAME = "BAAI/bge-small-zh-v1.5"
 _EMBED_DIM = 512  # bge-small-zh-v1.5 输出维度
 _RRF_K = 60       # RRF 融合常数（业界惯例；越大越平滑，越小越偏向头部名次）
 _embedder: SentenceTransformer | None = None
+
+# RRF 融合后进入 Cross-Encoder 重排的候选数：比 top_k（3~5）宽、比召回（30+30）窄——
+# 漏斗腰部。20 个候选 CPU 精排约 0.5~1s；调小到 10 可减半时延（质量略降）。
+_RERANK_N = 20
+_reranker: CrossEncoder | None = None
 
 
 def _tokenize(text: str) -> list[str]:
@@ -71,6 +84,22 @@ def _embed(texts: list[str]) -> list[list[float]]:
         convert_to_numpy=True,
     )
     return vectors.tolist()
+
+
+def get_reranker() -> CrossEncoder:
+    """懒加载 Cross-Encoder 重排模型（进程内单例，避免重复加载 ~1.1GB 权重）。
+
+    首次调用需读盘/下载权重（数秒），之后复用。模型名来自 settings.rerank_model
+    （.env 的 RERANK_MODEL）。公开命名供 main.py 启动预热调用，避免首次查询多等数秒。
+    """
+    global _reranker
+    if _reranker is None:
+        from core.config import settings
+        _reranker = CrossEncoder(
+            settings.rerank_model,
+            max_length=512,   # 超长 searchable_text 截断——重排看头部语义足够
+        )
+    return _reranker
 
 
 def _extract_best_chunk(content: str, chunk_size: int = 500) -> str:
@@ -265,11 +294,8 @@ class KnowledgeBaseTool(BaseTool):
             "required": ["query"],
         }
 
-    # 双路各召回的候选数（融合前）：取得比 top_k 宽，给 RRF 足够的重排空间
+    # 双路各召回的候选数（融合前）：取得比 top_k 宽，给 RRF/重排足够的重排空间
     _RECALL_N = 30
-    # 融合后 rrf_score 低于此值视为"几乎无匹配"，整体判为未命中
-    # （RRF 分数量级由 1/(k+rank) 决定，k=60 时单路第 1 名约 0.016，两路都命中约 0.032）
-    _RRF_MIN = 0.005
 
     def _dense_rank(self, query: str) -> list[int]:
         """稠密召回：query 编码后在 Qdrant 找近邻，返回 chunk 下标按相似度降序。"""
@@ -294,7 +320,14 @@ class KnowledgeBaseTool(BaseTool):
 
     async def execute(self, inputs: dict) -> str:
         """
-        检索知识库：BM25 + 向量双路召回 → RRF 融合 → 返回 top_k。
+        检索知识库：BM25 + 向量双路召回 → RRF 融合 → Cross-Encoder 重排 → top_k。
+
+        三层漏斗（业界两阶段检索的标准架构）：
+        1. 召回（各取前 _RECALL_N=30）：BM25 + 向量，便宜且可索引；
+        2. RRF 融合（取前 _RERANK_N=20）：名次融合，双路共识优先；
+        3. Cross-Encoder 精排：query 与文档联合编码输出相关性（sigmoid 后 0~1），
+           rerank_score 为最终排序依据，也是未命中判定——全部候选低于
+           settings.rerank_min_score 时 found=false（无关查询真拒答）。
 
         inputs 字典由 LLM 填写，包含：
             query   搜索问题（必填）
@@ -322,19 +355,39 @@ class KnowledgeBaseTool(BaseTool):
         for rank, i in enumerate(sparse):
             rrf[i] = rrf.get(i, 0.0) + 1.0 / (_RRF_K + rank + 1)
 
-        ranked = sorted(rrf, key=lambda i: rrf[i], reverse=True)
+        # RRF 只负责"选出谁进精排"（名次分无法做绝对判断），最终排序交给重排
+        ranked = sorted(rrf, key=lambda i: rrf[i], reverse=True)[:_RERANK_N]
+        if not ranked:
+            return json.dumps({
+                "found": False,
+                "message": "未找到相关内容",
+            }, ensure_ascii=False)
 
+        # 3. Cross-Encoder 重排：query 与完整 searchable_text（含标题路径）逐对联合编码。
+        #    CPU 密集（每对一次前向），放线程池避免阻塞事件循环。
+        #    activation_fn 显式传 Sigmoid：ST 5.x 的 predict 默认输出 raw logits，
+        #    sigmoid 后才是 0~1 相关性分数（对排序无影响，但阈值判断必须有确定量纲）。
+        pairs = [(query, self._index_text(self._docs[i])) for i in ranked]
+        scores = await asyncio.to_thread(
+            get_reranker().predict, pairs, activation_fn=torch.nn.Sigmoid(),
+        )
+
+        order = sorted(range(len(ranked)), key=lambda j: scores[j], reverse=True)
+
+        from core.config import settings
         results = []
-        for i in ranked:
-            score = rrf[i]
-            if score < self._RRF_MIN:   # 融合后仍极低，判为无匹配
+        for j in order:
+            score = float(scores[j])
+            if score < settings.rerank_min_score:   # 低于相关性阈值：不相关，其后更低，截断
                 break
+            i = ranked[j]
             doc = self._docs[i]
             results.append({
                 "title": doc.title,
                 "source": doc.source,
-                "title_path": doc.title_path,   # 命中片段所在的标题层级，供来源归因
-                "rrf_score": round(score, 4),   # 融合置信度，Agent 判断是否改写重试的核心信号
+                "title_path": doc.title_path,          # 命中片段所在的标题层级，供来源归因
+                "rerank_score": round(score, 4),       # 最终排序依据：Cross-Encoder 相关性（0~1）
+                "rrf_score": round(rrf[i], 4),         # 参考：双路一致性（双路命中≈0.03x / 单路≈0.01x）
                 "content": _extract_best_chunk(doc.text),
                 "has_images": doc.image_count > 0,
             })

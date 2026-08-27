@@ -128,12 +128,15 @@ async def _warmup_kb():
 
     与用户首次调用共享 KnowledgeBaseTool.ensure_loaded 的锁：预热进行中若有
     检索请求，请求会在锁上等预热完成（而不是触发第二次构建）。
+    同时预加载 Cross-Encoder 重排模型（~1.1GB 权重读盘数秒），避免首次查询多等。
     失败只记日志、不影响服务启动——大不了退回懒加载语义，首次调用时再构建。
     """
     try:
         kb = get_kb_tool()
         await kb.ensure_loaded()
-        logger.info("kb_warmup_done", doc_count=len(kb._docs))
+        from tools.builtin.knowledge_base import get_reranker
+        await asyncio.to_thread(get_reranker)
+        logger.info("kb_warmup_done", doc_count=len(kb._docs), reranker="ready")
     except Exception as e:
         logger.warning("kb_warmup_failed", error=str(e))
 
