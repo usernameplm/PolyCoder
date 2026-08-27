@@ -102,8 +102,15 @@ def get_reranker() -> CrossEncoder:
     return _reranker
 
 
-def _extract_best_chunk(content: str, chunk_size: int = 500) -> str:
-    """截取文档开头一段作为展示片段（向量检索命中的是整块，这里只做长度裁剪）。"""
+def _extract_best_chunk(content: str, chunk_size: int = 2000) -> str:
+    """返回 chunk 正文（超长才裁剪），检索命中的是整块，这里只做长度兜底。
+
+    为什么是 2000 而不是更早的 500：chunk 本身已由 splitter 按 MAX_TOKENS=350
+    （约 700 汉字）控长，500 字符会把相当一部分 chunk 截断成半截规范——而 Skill
+    要求"原样引用规范原文、不得编造"，拿到半句规范的 LLM 容易顺势补全（幻觉）。
+    2000 足以容纳完整 chunk，截断几乎不再发生；top_k=3 时最多约 6000 字符，
+    token 成本可接受。
+    """
     content = content.strip()
     if len(content) <= chunk_size:
         return content
@@ -270,8 +277,9 @@ class KnowledgeBaseTool(BaseTool):
         return (
             f"搜索本地知识库（已加载 {count} 个文档块，支持 PDF、图片、文本）。"
             "需要查内部 API 规范、编码规范、错误码、架构约定等文档内容时调用。"
-            "采用 BM25 + 向量双路召回、RRF 融合排序，"
-            "返回最相关的文档片段（含 title/source/title_path/rrf_score）作为回答依据。"
+            "采用 BM25 + 向量双路召回、RRF 融合、Cross-Encoder 精排，"
+            "返回最相关的文档片段（含 title/source/title_path/rerank_score）作为回答依据；"
+            "相关性过低的结果会被过滤，全部过滤时返回 found=false。"
         )
 
     @property
