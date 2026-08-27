@@ -66,33 +66,66 @@ class FeishuClient:
                 },
             )
 
+    # 单个 markdown 元素的 content 长度上限（飞书卡片限制，留余量取 9000）
+    _MD_SPLIT_LIMIT = 9000
+
+    @classmethod
+    def _split_markdown(cls, markdown: str) -> list[str]:
+        """超长 Markdown 按段落边界拆分为多段，避免超出卡片长度上限导致发送失败。
+
+        拆分点选在空行（段落边界）处，尽量不破坏语法结构；
+        极少数跨段落的代码块可能被切开（代码块内含空行时），属可接受的降级。
+        """
+        if len(markdown) <= cls._MD_SPLIT_LIMIT:
+            return [markdown]
+        parts: list[str] = []
+        cur = ""
+        for para in markdown.split("\n\n"):
+            if cur and len(cur) + len(para) + 2 > cls._MD_SPLIT_LIMIT:
+                parts.append(cur)
+                cur = para
+            else:
+                cur = f"{cur}\n\n{para}" if cur else para
+        if cur:
+            parts.append(cur)
+        return parts
+
     async def send_markdown(self, receive_id: str, markdown: str, id_type: str = "open_id"):
         """
-        以交互式卡片（interactive）发送 Markdown 内容——飞书的 text 类型不渲染 Markdown，
-        必须用卡片里的 markdown 元素，才能显示加粗、代码块、列表、链接等格式。
+        以交互式卡片（interactive）发送 Markdown 内容。
+
+        使用卡片 JSON 2.0 结构（schema: "2.0" + body.elements）——旧版 1.0 的
+        markdown 组件只支持文本/图片/分割线等基础语法，Agent 回复里的表格、标题、
+        多级列表会原样显示不渲染；2.0 的富文本组件完整支持这些语法。
+        超长内容自动按段落拆分为多张卡片发送。
 
         receive_id / id_type：同 send_text。
         """
-        card = {
-            "config": {"wide_screen_mode": True},
-            "elements": [
-                {"tag": "markdown", "content": markdown},
-            ],
-        }
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={id_type}",
-                headers=await self._headers(),
-                json={
-                    "receive_id": receive_id,
-                    "msg_type": "interactive",
-                    "content": json.dumps(card, ensure_ascii=False),
+        last_data = {}
+        for part in self._split_markdown(markdown):
+            card = {
+                "schema": "2.0",
+                "body": {
+                    "elements": [
+                        {"tag": "markdown", "content": part},
+                    ],
                 },
-            )
-        data = resp.json()
-        if data.get("code") != 0:
-            raise RuntimeError(f"send_markdown 失败：code={data.get('code')} msg={data.get('msg')}")
-        return data.get("data", {})
+            }
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={id_type}",
+                    headers=await self._headers(),
+                    json={
+                        "receive_id": receive_id,
+                        "msg_type": "interactive",
+                        "content": json.dumps(card, ensure_ascii=False),
+                    },
+                )
+            data = resp.json()
+            if data.get("code") != 0:
+                raise RuntimeError(f"send_markdown 失败：code={data.get('code')} msg={data.get('msg')}")
+            last_data = data.get("data", {})
+        return last_data
 
     async def add_reaction(self, message_id: str, emoji: str = "OnIt") -> dict:
         """
