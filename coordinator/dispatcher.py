@@ -151,7 +151,10 @@ async def _run_one(
     # 把前置任务的结果作为 context 传入
     context = {dep: prior_results[dep] for dep in spec.depends_on if dep in prior_results}
 
-    log.info("dispatch_task_start", agent=spec.agent, task_id=spec.id)
+    # depends_on / context_keys：排查"调度依赖是否正确、前置结果有没有注入"用——
+    # 前者看规划的依赖边，后者看实际拿到的结果键（两者应一致，不一致说明前置任务失败被跳过）
+    log.info("dispatch_task_start", agent=spec.agent, task_id=spec.id,
+             depends_on=spec.depends_on, context_keys=list(context.keys()))
     text, usage = await agent.run(task=spec.input, context=context or None)
     log.info("dispatch_task_done", agent=spec.agent, task_id=spec.id, result_chars=len(text))
     if on_task_done:
