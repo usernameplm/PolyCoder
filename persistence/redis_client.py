@@ -1,6 +1,6 @@
 # persistence/redis_client.py
 """
-创建 Redis 异步客户端。所有需要用 Redis 的模块（Blackboard、SessionStore）
+创建 Redis 异步客户端。所有需要用 Redis 的模块（如 SessionStore 会话持久化）
 都从这里拿同一个客户端实例，不要各自建各自的连接。
 """
 import os

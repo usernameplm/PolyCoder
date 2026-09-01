@@ -24,14 +24,8 @@ from observability.metrics import generate_latest, CONTENT_TYPE_LATEST, record_r
 from providers.types import Usage
 
 import asyncio
-from swarm.blackboard import Blackboard
-from swarm.reviewer_agent import ReviewerSwarmAgent
-from swarm.debugger_agent import DebuggerSwarmAgent
-from swarm.test_writer_agent import TestWriterSwarmAgent
-from swarm.task_types import TaskType
 from persistence.redis_client import create_redis_client
-from swarm.code_extractor import extract_python_code
-from core.workspace import get_workspace, resolve_safe_path, PathTraversalError
+from core.workspace import get_workspace
 
 from coordinator.agent import CoordinatorAgent, clear_session
 from observability.logging import logger, setup_logging
@@ -43,8 +37,6 @@ from core.kb_ingest import (
     validate_kb_file,
     save_kb_file,
 )
-
-from typing import Any
 
 
 # ── 请求/响应数据格式定义 ──────────────────────────────────────────
@@ -76,45 +68,14 @@ class ClearSessionRequest(BaseModel):
     session_id: str = Field(..., min_length=1, description="要清除的会话 ID")
 
 
-class SwarmAskRequest(BaseModel):
-    """POST /swarm/ask 的请求体格式"""
-    task_type: TaskType = Field(..., description="任务类型，范围见 swarm/task_types.py", examples=["code_review"])
-    payload: dict = Field(..., description="任务内容，字段随 task_type 变化，如 {'code': '...', 'file': 'a.py'}")
-    timeout: float = Field(default=30.0, ge=1.0, le=120.0, description="最长等待秒数，超时仍未完成则返回当前状态（一般是 pending）")
-
-
-class SwarmAskResponse(BaseModel):
-    """POST /swarm/ask 的响应体格式"""
-    task_id: str
-    status: str                 # pending | claimed | done | failed
-    result: Any = None
-    error: str | None = None
-    derived_task_ids: list[str] = Field(default_factory=list, description="这个任务自动派生出的子任务 ID 列表，可用 GET /swarm/tasks/{id} 逐个查询")
-
-
-class ApplyRequest(BaseModel):
-    """POST /swarm/tasks/{task_id}/apply 的请求体格式"""
-    path: str = Field(..., min_length=1, description="写入的目标路径，相对工作目录（WORKSPACE），如 'out/auth.fixed.py'")
-
-
-class ApplyResponse(BaseModel):
-    """POST /swarm/tasks/{task_id}/apply 的响应体格式"""
-    path: str
-    bytes_written: int
-    source: str
-
-
 # ── 应用生命周期（启动/关闭钩子）────────────────────────────────────
 
 # 全局 Coordinator 实例（POST /ask 走这条架构：规划 → 分发 → 聚合）
 _coordinator = CoordinatorAgent()
 
-# 全局白板 + Swarm Agent 后台任务（POST /swarm/ask 走这条架构：发布任务到白板，
-# 由常驻 Swarm Agent 异步认领执行），跟 _coordinator 一样，启动时初始化一次
-_blackboard = Blackboard()
-_swarm_agent_tasks: list[asyncio.Task] = []
+# Redis 客户端：会话持久化（SessionStore）用。Swarm 白板已随 swarm/ 模块移除（2026-09），
+# 其持久化消费者一并消失，Redis 仅剩会话记忆一个用途
 _redis_client = create_redis_client()
-_swarm_save_task: asyncio.Task | None = None
 
 # 知识库重建互斥锁已移至 core/kb_ingest.py（kb_ingest_lock，本文件以 _kb_reload_lock
 # 别名引用）：上传入库、reload、飞书文件消息共用同一把锁，"写盘+重建"整体串行
@@ -141,26 +102,9 @@ async def _warmup_kb():
         logger.warning("kb_warmup_failed", error=str(e))
 
 
-async def periodic_save(blackboard: Blackboard, redis_client, interval: float = 5.0):
-    """后台循环：每隔 interval 秒把白板状态备份到 Redis，直到被取消。"""
-    fail_count = 0
-    while True:
-        await asyncio.sleep(interval)
-        try:
-            await redis_client.ping()
-            fail_count = 0
-            await blackboard.save_to_redis(redis_client)
-        except Exception:
-            fail_count += 1
-            if fail_count == 1:
-                logger.warning("periodic_save_redis_unavailable")
-            if fail_count >= 3:
-                await asyncio.sleep(60)  # Redis 持续不可用时放慢重试频率
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _swarm_save_task, _kb_warmup_task
+    global _kb_warmup_task
 
     setup_logging()
     setup_tracing(service_name="my-agent", otlp_endpoint=settings.otel_exporter_otlp_endpoint or None)
@@ -175,26 +119,12 @@ async def lifespan(app: FastAPI):
     logger.info("api_docs_url", url="http://localhost:8002/docs")
     logger.info("stream_test_hint", hint="curl -N 'http://localhost:8002/ask/stream?question=你好'")
 
-    # 1. 启动时先尝试从 Redis 恢复上次未完成的任务
-    await _blackboard.load_from_redis(_redis_client)
-
-    # 2. 常驻 Swarm Agent
-    agents = [
-        ReviewerSwarmAgent(_blackboard),
-        DebuggerSwarmAgent(_blackboard),
-        TestWriterSwarmAgent(_blackboard),
-    ]
-    _swarm_agent_tasks.extend(asyncio.create_task(a.start()) for a in agents)
-
-    # 3. 后台定期备份，不阻塞主流程
-    _swarm_save_task = asyncio.create_task(periodic_save(_blackboard, _redis_client))
-
-    # 4. 知识库后台预热：不等第一次调用就开始构建索引（扫描文档 + embedding + BM25），
+    # 1. 知识库后台预热：不等第一次调用就开始构建索引（扫描文档 + embedding + BM25），
     #    首次提问大概率已就绪；预热期间进来的检索请求会在 ensure_loaded 的锁上等待，
     #    不会触发重复构建。失败不影响服务（退回懒加载语义）。
     _kb_warmup_task = asyncio.create_task(_warmup_kb())
 
-    # 5. 启动飞书 WebSocket（配置了 App ID/Secret 才启动），在后台任务里运行，不阻塞主服务
+    # 2. 启动飞书 WebSocket（配置了 App ID/Secret 才启动），在后台任务里运行，不阻塞主服务
     feishu_task = None
     if settings.feishu_app_id and settings.feishu_app_secret:
         from feishu.ws_manager import FeishuWSManager
@@ -204,7 +134,7 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # 6. 收尾：停预热、停飞书、停 Agent、停后台备份任务、退出前再存一次、关闭连接
+    # 3. 收尾：停预热、停飞书、关闭连接
     if _kb_warmup_task:
         _kb_warmup_task.cancel()
         try:
@@ -219,12 +149,6 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
 
-    for task in _swarm_agent_tasks:
-        task.cancel()
-    await asyncio.gather(*_swarm_agent_tasks, return_exceptions=True)
-
-    _swarm_save_task.cancel()
-    await _blackboard.save_to_redis(_redis_client)
     await _redis_client.close()
     logger.info("server_shutdown")
 
@@ -440,84 +364,6 @@ async def upload_kb_doc(files: list[UploadFile] = File(...)) -> dict:
                     "doc_count": len(kb._docs)}
                    for _, name, overwritten in checked]
         return {"status": "ok", "results": results}
-
-
-@app.post("/swarm/ask", response_model=SwarmAskResponse)
-async def swarm_ask_endpoint(req: SwarmAskRequest) -> SwarmAskResponse:
-    """
-    用法跟 /ask 类似：提交一个任务、等结果、拿到最终状态再返回。
-    跟 /ask 的区别在于编排方式——这里任务是发布到 Blackboard，由常驻的
-    Swarm Agent 通过 claim() 认领执行的，不是主 Agent 直接调用子 Agent。
-    """
-    try:
-        task_id = await _blackboard.post(req.task_type, req.payload)
-    except ValueError as e:
-        # 正常情况下 task_type 已经被 TaskType（Literal）挡在 API 校验层，
-        # 这里兜底的是"合法类型但没有 Agent 注册"这种内部配置错误
-        return SwarmAskResponse(task_id="", status="failed", error=str(e))
-
-    # Blackboard 目前只在"有新任务发布"时唤醒等待者，没有"某个任务完成"的专属信号，
-    # 所以这里用最简单的方式实现"等结果"：固定间隔轮询任务状态，直到 done/failed 或超时
-    deadline = time.time() + req.timeout
-    task = _blackboard.get_task(task_id)
-    while task.status in ("pending", "claimed") and time.time() < deadline:
-        await asyncio.sleep(0.3)
-        task = _blackboard.get_task(task_id)
-
-    return SwarmAskResponse(
-        task_id=task_id, status=task.status,
-        result=task.result, error=task.error,
-        derived_task_ids=task.derived_task_ids,
-    )
-
-
-@app.get("/swarm/tasks/{task_id}", response_model=SwarmAskResponse)
-async def get_swarm_task(task_id: str) -> SwarmAskResponse:
-    """按 task_id 补查任务最新状态，配合 /swarm/ask 超时后的场景使用。"""
-    task = _blackboard.get_task(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail=f"任务 {task_id} 不存在")
-    return SwarmAskResponse(
-        task_id=task.id, status=task.status,
-        result=task.result, error=task.error,
-        derived_task_ids=task.derived_task_ids,
-    )
-
-
-@app.get("/swarm/tasks")
-async def list_swarm_tasks() -> dict:
-    """白板整体状态摘要，如 {"pending": 2, "done": 5}，运维/监控用，不是业务调用入口。"""
-    return _blackboard.summary()
-
-
-@app.post("/swarm/tasks/{task_id}/apply", response_model=ApplyResponse)
-async def apply_swarm_task(task_id: str, req: ApplyRequest) -> ApplyResponse:
-    """
-    把任务结果里的代码块真正写到磁盘。
-    """
-    task = _blackboard.get_task(task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail=f"任务 {task_id} 不存在")
-
-    if task.status != "done":
-        raise HTTPException(status_code=409, detail=f"任务 {task_id} 当前状态是 {task.status}，未完成不能落地")
-
-    if not isinstance(task.result, str) or not task.result.strip():
-        raise HTTPException(status_code=400, detail=f"任务 {task_id} 没有可写入的文本结果")
-
-    code, source = extract_python_code(task.result)
-    if code is None:
-        raise HTTPException(status_code=400, detail="任务结果里没有找到可抽取的代码块（可能是 code_review 这类审查意见，本身不含代码）")
-
-    try:
-        target = resolve_safe_path(req.path)
-    except PathTraversalError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(code, encoding="utf-8")
-
-    return ApplyResponse(path=str(target), bytes_written=len(code.encode("utf-8")), source=source)
 
 
 @app.get("/")
