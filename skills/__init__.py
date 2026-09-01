@@ -3,7 +3,8 @@
 Skill 系统的公共入口：
   - SKILL_INDEX：技能索引表文本，拼到各子 Agent 的 system prompt 末尾（常驻，极短）
   - get_skill_guide_tool()：返回共享的 GetSkillGuideTool 实例，加进子 Agent 的 tools
-两套架构（SubAgent / SwarmAgent）都从这里取，保证索引和工具口径一致。
+所有子 Agent（SubAgent）都从这里取，保证索引和工具口径一致。
+（早期 SwarmAgent 也从这里取，Swarm 模块已于 2026-09 移除。）
 """
 from skills.loader import load_skills, build_skill_index
 from skills.skill_tool import GetSkillGuideTool
