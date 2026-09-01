@@ -10,6 +10,9 @@ Agentic Loop 核心实现。
 
 与 claude-agent-sdk 的黑箱不同，这里每一行都是你能读、改、调试的代码。
 """
+import asyncio
+import time
+import uuid
 from dataclasses import dataclass
 from typing import Callable
 from providers.base import BaseProvider
@@ -17,6 +20,7 @@ from providers.types import (
     Message, ToolDefinition, TextBlock, ToolUseBlock,
     ContentBlock, MessageStop, TextDelta, Usage,
 )
+from core.metrics import SessionMetrics, TurnRecord, ToolRecord
 from .state import LoopState
 from .executor import ToolExecutor
 from .context import should_compress, compress_messages
@@ -38,6 +42,7 @@ class LoopResult:
     total_usage: Usage  # 全部轮次的累计 Token 用量
     turn_count: int     # 实际执行的轮次数
     stop_reason: str    # 终止原因（completed / max_turns / aborted）
+    metrics: SessionMetrics | None = None   # 本次 loop 的指标汇总（15 章埋点）
 
 
 async def run_agent_loop(
@@ -82,6 +87,14 @@ async def run_agent_loop(
     ]
     state = LoopState(messages=tuple(starting_messages))
 
+    # 初始化 metrics 收集器（15 章埋点）。
+    # model 必须用实际 Provider 的模型名——多 Provider 接入下费用按各家价目估算
+    _metrics = SessionMetrics(
+        session_id=session_id or str(uuid.uuid4())[:8],
+        question=prompt,
+        model=provider.model_name,
+    )
+
     # ── 主循环 ─────────────────────────────────────────────────────────────────
     with tracer.start_as_current_span(agent_name or "agent_loop") as loop_span:
         loop_span.set_attribute("session_id", session_id or "")
@@ -109,11 +122,13 @@ async def run_agent_loop(
                     max_turns=max_turns,
                     reason=STOP_MAX_TURNS,
                 )
+                _metrics.mark_end()
                 return LoopResult(
                     text=f"（已达最大轮次限制 {max_turns}，任务可能未完成）",
                     total_usage=state.total_usage,
                     turn_count=state.turn_count,
                     stop_reason=STOP_MAX_TURNS,
+                    metrics=_metrics,
                 )
 
             # [执行] 调用 LLM，收集本轮输出
@@ -123,6 +138,7 @@ async def run_agent_loop(
             turn_stop_reason: str | None = None   # 本轮 Provider 返回的停止原因（截断诊断用）
 
             with tracer.start_as_current_span(f"turn_{state.turn_count}") as turn_span:
+                _t_llm = time.time()   # LLM 调用计时（流式/非流式统一覆盖）
                 if on_text_delta:
                     # 流式模式：边生成边通过回调传出文本
                     pending_tool_inputs: dict[str, str] = {}   # tool_id → 累积的 JSON 字符串
@@ -185,6 +201,18 @@ async def run_agent_loop(
                 turn_span.set_attribute("output_tokens", turn_usage.output_tokens)
                 turn_span.set_attribute("tool_calls", [tc.name for tc in tool_calls])
 
+                # 记录本轮 LLM 调用（流式/非流式统一在此记录，两种模式的数据已齐备）
+                _metrics.turns.append(TurnRecord(
+                    turn_index=state.turn_count,
+                    duration_ms=(time.time() - _t_llm) * 1000,
+                    input_tokens=turn_usage.input_tokens,
+                    output_tokens=turn_usage.output_tokens,
+                    cache_read_tokens=turn_usage.cache_read_tokens,
+                    cache_write_tokens=turn_usage.cache_write_tokens,
+                    tool_calls=[tc.name for tc in tool_calls],
+                    stop_reason=turn_stop_reason or "end_turn",
+                ))
+
             # 累积 Token 用量
             state = state.next_turn("processing", turn_usage)
 
@@ -209,21 +237,25 @@ async def run_agent_loop(
                     total_output_tokens=state.total_usage.output_tokens,
                     stop_reason=STOP_COMPLETED,
                 )
+                _metrics.mark_end()
                 return LoopResult(
                     text=final_text,
                     total_usage=state.total_usage,
                     turn_count=state.turn_count,
                     stop_reason=STOP_COMPLETED,
+                    metrics=_metrics,
                 )
 
             # [执行] 并行执行所有工具
             if executor is None:
                 log.error("agent_loop_no_executor", turn=state.turn_count)
+                _metrics.mark_end()
                 return LoopResult(
                     text="（错误：Agent 决定使用工具，但未配置 ToolExecutor）",
                     total_usage=state.total_usage,
                     turn_count=state.turn_count,
                     stop_reason=STOP_ABORTED,
+                    metrics=_metrics,
                 )
 
             log.info(
@@ -235,9 +267,22 @@ async def run_agent_loop(
                 tool_calls=[tc.name for tc in tool_calls],
                 stop_reason="tool_use",
             )
-            # 工具并行执行（ToolExecutor 内部用 asyncio.gather），
-            # 每个工具调用的 Span 在 executor._execute_one 里创建，见该文件
-            tool_results = await executor.execute_all(tool_calls)
+
+            # 逐个执行工具并记录耗时（并发执行，各自计时，15 章埋点）。
+            # 与原 executor.execute_all(tool_calls) 等价——内部本来就是 gather，
+            # 这里拆成单工具调用以便给每个 ToolRecord 计时。
+            async def _timed_execute(tc: ToolUseBlock):
+                t0 = time.time()
+                result_block = (await executor.execute_all([tc]))[0]
+                _metrics.tool_records.append(ToolRecord(
+                    tool_name=tc.name,
+                    duration_ms=(time.time() - t0) * 1000,
+                    success=not result_block.is_error,
+                    error="" if not result_block.is_error else result_block.content[:200],
+                ))
+                return result_block
+
+            tool_results = list(await asyncio.gather(*[_timed_execute(tc) for tc in tool_calls]))
 
             # [构建] 下一轮的消息历史
             # 协议要求：

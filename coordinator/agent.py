@@ -11,6 +11,7 @@ from observability.tracing import tracer
 from persistence.session_store import SessionStore
 from persistence.redis_client import create_redis_client
 from providers.types import Message, Usage
+from core.metrics import SessionMetrics, merge_metrics
 
 # 会话存储：JSONL 落盘 + Redis 缓存最近历史（第 10 章）。与 agent/agent.py 用的是
 # 同一套 SessionStore/redis_client 配置，两条架构各自维护自己的 SessionStore 实例，
@@ -29,6 +30,7 @@ class AskResult:
     input_tokens: int
     output_tokens: int
     turn_count: int = 1
+    metrics: SessionMetrics | None = None   # 请求级指标（规划+各子 Agent 合并，15.6）
 
 
 class CoordinatorAgent:
@@ -47,10 +49,11 @@ class CoordinatorAgent:
                 await _store.append_message(session_id, "user", user_request)
 
             # 第一步：规划任务（把历史传进去，让规划器理解上下文中的指代）
-            tasks, direct_reply, plan_usage = await make_plan(
+            tasks, direct_reply, plan_usage, plan_metrics = await make_plan(
                 user_request, session_id=session_id, history=history,
             )
             usages = [plan_usage]
+            metrics_parts: list[SessionMetrics] = [plan_metrics]
 
             if direct_reply is not None:
                 log.info("coordinator_direct_reply", reply_chars=len(direct_reply))
@@ -64,8 +67,9 @@ class CoordinatorAgent:
                          task_ids=[t.id for t in tasks])
 
                 # 第二步：分发执行
-                results, dispatch_usage = await dispatch(tasks, session_id=session_id)
+                results, dispatch_usage, dispatch_metrics = await dispatch(tasks, session_id=session_id)
                 usages.append(dispatch_usage)
+                metrics_parts.extend(dispatch_metrics)
 
                 # 第三步：聚合结果
                 text = _aggregate(tasks, results)
@@ -74,7 +78,12 @@ class CoordinatorAgent:
                 await _store.append_message(session_id, "assistant", text)
 
             total = _sum_usage(usages)
-            return AskResult(text=text, input_tokens=total.input_tokens, output_tokens=total.output_tokens)
+            return AskResult(
+                text=text,
+                input_tokens=total.input_tokens,
+                output_tokens=total.output_tokens,
+                metrics=merge_metrics(session_id or "anonymous", user_request, metrics_parts),
+            )
 
     async def ask_stream(self, user_request: str, session_id: str | None = None) -> AsyncGenerator[str, None]:
         """
@@ -93,7 +102,7 @@ class CoordinatorAgent:
                 history = await _store.load_messages(session_id, max_turns=10)
                 await _store.append_message(session_id, "user", user_request)
 
-            tasks, direct_reply, _plan_usage = await make_plan(
+            tasks, direct_reply, _plan_usage, _plan_metrics = await make_plan(
                 user_request, session_id=session_id, history=history,
             )
 

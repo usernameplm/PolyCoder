@@ -56,9 +56,10 @@ async def dispatch(
     tasks: list[TaskSpec],
     session_id: str | None = None,
     on_task_done: Callable[[TaskSpec, str], None] | None = None,
-) -> tuple[dict[str, str], Usage]:
+) -> tuple[dict[str, str], Usage, list]:
     """
-    按拓扑顺序执行所有任务，返回 ({task_id: 结果文字} 的映射, 全部子任务汇总用量)。
+    按拓扑顺序执行所有任务，返回
+    ({task_id: 结果文字} 的映射, 全部子任务汇总用量, 各子任务的 SessionMetrics 列表)。
 
     算法（拓扑排序 + 波次并行）：
     1. 找出所有没有依赖的任务（入度为 0）→ 波次 1
@@ -68,7 +69,7 @@ async def dispatch(
     """
     log = logger.bind(session_id=session_id) if session_id else logger
     if not tasks:
-        return {}, Usage()
+        return {}, Usage(), []
 
     log.info("dispatch_start", task_count=len(tasks))
 
@@ -77,6 +78,7 @@ async def dispatch(
     results: dict[str, str] = {}
     errors: dict[str, str] = {}
     usages: list[Usage] = []
+    metrics_parts: list = []   # 各子任务的 SessionMetrics（15.6 供 Coordinator 合并）
 
     # 依赖计数（入度）
     in_degree = {t.id: len(t.depends_on) for t in tasks}
@@ -119,9 +121,11 @@ async def dispatch(
                     errors[spec.id] = str(outcome)
                     log.error("dispatch_task_error", task_id=spec.id, agent=spec.agent, error=str(outcome))
                 else:
-                    text, usage = outcome
+                    text, usage, metrics = outcome
                     results[spec.id] = text
                     usages.append(usage)
+                    if metrics is not None:
+                        metrics_parts.append(metrics)
 
         # 更新依赖计数，解锁下一波次
         for tid in wave:
@@ -132,7 +136,7 @@ async def dispatch(
                 if in_degree[child_id] == 0:
                     ready.append(child_id)
 
-    return results, _sum_usage(usages)
+    return results, _sum_usage(usages), metrics_parts
 
 
 async def _run_one(
@@ -140,7 +144,7 @@ async def _run_one(
     prior_results: dict[str, str],
     log=None,
     on_task_done: Callable[[TaskSpec, str], None] | None = None,
-) -> tuple[str, Usage]:
+) -> tuple[str, Usage, "SessionMetrics | None"]:
     """执行单个任务，把前置任务的结果注入 context。"""
     if log is None:
         log = logger
@@ -155,10 +159,10 @@ async def _run_one(
     # 前者看规划的依赖边，后者看实际拿到的结果键（两者应一致，不一致说明前置任务失败被跳过）
     log.info("dispatch_task_start", agent=spec.agent, task_id=spec.id,
              depends_on=spec.depends_on, context_keys=list(context.keys()))
-    text, usage = await agent.run(task=spec.input, context=context or None)
+    text, usage, metrics = await agent.run(task=spec.input, context=context or None)
     log.info("dispatch_task_done", agent=spec.agent, task_id=spec.id, result_chars=len(text))
     if on_task_done:
         # 在这里调用（_run_one 完成的时刻），而不是等 dispatch() 里整个波次的
         # asyncio.gather 都结束——这样 ask_stream() 才能做到"哪个子任务先跑完就先推送"。
         on_task_done(spec, text)
-    return text, usage
+    return text, usage, metrics

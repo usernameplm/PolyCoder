@@ -55,6 +55,10 @@ async def main():
             total_output += result.output_tokens
             print(f"  （本次：输入 {result.input_tokens} / 输出 {result.output_tokens} tokens）")
 
+            # 会话指标报告（15.12）：轮次/延迟/Token/费用/工具调用一览
+            if result.metrics:
+                result.metrics.print_report()
+
         except Exception as e:
             print(f"\n[错误] {e}")
             print("提示：检查 .env 里的 ANTHROPIC_API_KEY 是否正确，以及网络是否正常。")

@@ -40,3 +40,6 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# 让 pytest 能 import 项目顶层模块（core/coordinator/...）——pytest 只会把测试文件
+# 所在目录（tests/）插入 sys.path，项目根目录需要显式声明
+pythonpath = ["."]

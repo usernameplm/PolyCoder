@@ -63,7 +63,7 @@ async def make_plan(
     user_request: str,
     session_id: str | None = None,
     history: list[Message] | None = None,
-) -> tuple[list[TaskSpec], str | None, Usage]:
+) -> tuple[list[TaskSpec], str | None, Usage, SessionMetrics]:
     """
     调用 LLM 生成任务计划。
 
@@ -71,21 +71,44 @@ async def make_plan(
     代词/指代（比如"再看看那个文件"），不传则视为无记忆的单轮请求。
 
     返回：
-        (TaskSpec 列表, 直接回复文字 or None, 本次调用的 Token 用量)
-        - 如果有任务：(tasks, None, usage)
-        - 如果不需要子 Agent：([], 直接回复文字, usage)
+        (TaskSpec 列表, 直接回复文字 or None, 本次调用的 Token 用量, 指标)
+        - 如果有任务：(tasks, None, usage, metrics)
+        - 如果不需要子 Agent：([], 直接回复文字, usage, metrics)
+        metrics 是规划这次 LLM 调用的 SessionMetrics（单轮），供 Coordinator 合并（15.6）。
     """
+    import time
+    import uuid
+    from core.metrics import SessionMetrics, TurnRecord
+
     log = logger.bind(session_id=session_id) if session_id else logger
     provider = get_provider()
 
     messages = list(history) if history else []
     messages.append(Message(role="user", content=[TextBlock(text=user_request)]))
 
+    # 规划是单次 provider.chat（不走 run_agent_loop），手动包一份 metrics
+    metrics = SessionMetrics(
+        session_id=session_id or str(uuid.uuid4())[:8],
+        question=user_request,
+        model=provider.model_name,
+    )
+    _t0 = time.time()
     response = await provider.chat(
         messages=messages,
         system=_COORDINATOR_SYSTEM,
         max_tokens=2048,
     )
+    metrics.turns.append(TurnRecord(
+        turn_index=0,
+        duration_ms=(time.time() - _t0) * 1000,
+        input_tokens=response.usage.input_tokens,
+        output_tokens=response.usage.output_tokens,
+        cache_read_tokens=response.usage.cache_read_tokens,
+        cache_write_tokens=response.usage.cache_write_tokens,
+        tool_calls=[],
+        stop_reason=response.stop_reason or "end_turn",
+    ))
+    metrics.mark_end()
 
     raw_text = ""
     for block in response.content:
@@ -93,7 +116,7 @@ async def make_plan(
             raw_text += block.text
 
     tasks, direct_reply = _parse_plan(raw_text, log)
-    return tasks, direct_reply, response.usage
+    return tasks, direct_reply, response.usage, metrics
 
 
 def _parse_plan(text: str, log=None) -> tuple[list[TaskSpec], str | None]:

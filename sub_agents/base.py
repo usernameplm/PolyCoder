@@ -96,4 +96,5 @@ class SubAgent(ABC):
         )
 
         log.info("sub_agent_done", result_chars=len(result.text))
-        return result.text, result.total_usage
+        # 返回三元组：文字 + 用量 + 本次 loop 的指标（15 章埋点，供 Coordinator 合并）
+        return result.text, result.total_usage, result.metrics

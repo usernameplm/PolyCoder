@@ -179,6 +179,9 @@ class SessionMetrics:
             "gpt-4o":                (2.5, 1.25, 0.0, 10.0),   # OpenAI 无独立缓存写入价
             "gpt-4o-mini":           (0.15, 0.075, 0.0, 0.60),
             "gemini-2.5-pro":        (1.25, 0.3125, 0.0, 10.0),
+            # 本项目实际使用的模型（2026-08 补录，价格以各家官网为准）
+            "deepseek-v4-pro":       (0.27, 0.07, 0.0, 1.10),
+            "mimo-v2.5":             (1.0, 0.02, 0.0, 2.0),
             "_local":                (0.0, 0.0, 0.0, 0.0),      # 自部署本地模型
         }
         # 未知模型给一个保守的通用兜底价，并（可选）在这里打日志提醒补价
@@ -237,3 +240,28 @@ class SessionMetrics:
             "total_duration_ms": round(self.total_duration_ms, 1),
             "estimated_cost_usd": round(self.estimated_cost_usd, 6),
         }
+
+
+def merge_metrics(session_id: str, question: str, parts: list[SessionMetrics]) -> SessionMetrics:
+    """把多个子调用（规划 + 各子 Agent）各自的 SessionMetrics 合并成一份汇总。
+
+    Coordinator 一次 run() 背后是多次 run_agent_loop（规划一次 + 每个子 Agent 各次），
+    每次各自产出一个 SessionMetrics——本函数把它们合并为请求级汇总。
+
+    ⚠️ 端到端时长必须显式接管：新建的 merged 其 _start_time 是「此刻」，
+    直接用会算出 ≈0。真实跨度 = 最早的子调用开始 → 最晚的子调用结束。
+    这里的「端到端」是各子调用时间跨度的并集上界；若子 Agent 并行跑，
+    它等于墙钟时间（wall-clock），而非各段耗时相加。
+    """
+    model = parts[0].model if parts else "claude-sonnet-4-6"
+    merged = SessionMetrics(session_id=session_id, question=question, model=model)
+    for part in parts:
+        merged.turns.extend(part.turns)
+        merged.tool_records.extend(part.tool_records)
+    starts = [p._start_time for p in parts]
+    ends = [p._end_time for p in parts if p._end_time is not None]
+    if starts:
+        merged._start_time = min(starts)
+        # 子调用可能有未 mark_end 的，用其 _start_time 兜底，避免 max() 空序列
+        merged._end_time = max(ends) if ends else max(starts)
+    return merged
