@@ -20,7 +20,7 @@ Skills 系统、会话持久化、会话指标收集、飞书机器人与完整�
 | **专家子 Agent** | code_writer / code_reviewer / debugger / test_writer / knowledge_agent，各自带独立 system prompt 与工具集 |
 | **本地 RAG 知识库** | BM25（稀疏）+ 向量（bge-small-zh-v1.5 + Qdrant）双路召回 + RRF 融合 + Cross-Encoder（bge-reranker）重排；支持 txt/md/pdf/图片多模态解析，无关查询真拒答 |
 | **知识库热更新与上传** | `POST /kb/reload` 免重启重建索引，`POST /kb/upload` 网页上传入库，飞书 file/image 消息自动入库 |
-| **Skills 系统** | 8 个技能索引常驻 system prompt，LLM 在循环中用 `get_skill_guide` 工具按需加载 SKILL.md 全文 |
+| **Skills 系统** | 7 个技能索引常驻 system prompt，LLM 在循环中用 `get_skill_guide` 工具按需加载 SKILL.md 全文 |
 | **会话持久化** | JSONL 落盘 + Redis 缓存最近历史，支持多轮记忆与断点续传 |
 | **会话指标收集** | `core/metrics.py` 逐轮/逐工具埋点，汇总延迟、Token、Prompt Cache 命中率、按多 Provider 价目估算费用 |
 | **工作目录沙箱** | 所有工具与子 Agent 的文件操作限定在 `WORKSPACE` 内，禁止 `../` / 绝对路径穿越 |
