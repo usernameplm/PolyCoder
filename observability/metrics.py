@@ -56,6 +56,20 @@ token_usage_total = Counter(
 )
 
 
+# ── 依赖上下文压缩（14.15）──────────────────────────────────────────────────
+
+context_compaction_total = Counter(
+    "context_compaction_total",
+    "开启压缩后下游任务注入前置产出的次数",
+    ["result"],   # truncated / passthrough
+)
+
+context_compaction_saved_chars_total = Counter(
+    "context_compaction_saved_chars_total",
+    "压缩累计少注入的字符数（已扣除回溯提示）",
+)
+
+
 # ── 辅助函数 ──────────────────────────────────────────────────────────────────
 
 def record_request(provider: str, model: str, status: str, latency: float, usage=None):

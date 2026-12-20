@@ -5,9 +5,15 @@
 import asyncio
 from collections import defaultdict, deque
 from typing import Callable
+from .context_compactor import compact_context
 from .planner import TaskSpec
+from core.config import settings
+from core.metrics import SessionMetrics
 from observability.logging import logger
+from observability.metrics import context_compaction_total, context_compaction_saved_chars_total
 from providers.types import Usage
+from tools.base import BaseTool
+from tools.builtin.prior_output import GetPriorOutputTool
 
 
 def _sum_usage(usages: list[Usage]) -> Usage:
@@ -139,12 +145,38 @@ async def dispatch(
     return results, _sum_usage(usages), metrics_parts
 
 
+async def _prepare_context(
+    spec: TaskSpec, raw_context: dict[str, str], log,
+) -> tuple[dict[str, str], list[BaseTool] | None]:
+    """只压缩当前任务的依赖副本，其他下游任务仍从完整产出独立分配预算。"""
+    if not settings.context_compaction_enabled or not raw_context:
+        return raw_context, None
+
+    if sum(map(len, raw_context.values())) > settings.context_budget_chars:
+        # 相关性计算可能加载并运行 embedding 模型，不能阻塞同一波次的其他任务。
+        report = await asyncio.to_thread(compact_context, spec.input, raw_context)
+        truncated = report.truncated_ids
+        if truncated:
+            context_compaction_total.labels(result="truncated").inc()
+            context_compaction_saved_chars_total.inc(report.saved_chars)
+            log.info(
+                "context_compacted", task_id=spec.id, truncated=truncated,
+                original_chars=report.original_chars, kept_chars=report.kept_chars,
+                saved_chars=report.saved_chars,
+            )
+            recall = GetPriorOutputTool({dep: raw_context[dep] for dep in truncated})
+            return report.context, [recall]
+
+    context_compaction_total.labels(result="passthrough").inc()
+    return raw_context, None
+
+
 async def _run_one(
     spec: TaskSpec,
     prior_results: dict[str, str],
     log=None,
     on_task_done: Callable[[TaskSpec, str], None] | None = None,
-) -> tuple[str, Usage, "SessionMetrics | None"]:
+) -> tuple[str, Usage, SessionMetrics | None]:
     """执行单个任务，把前置任务的结果注入 context。"""
     if log is None:
         log = logger
@@ -152,14 +184,16 @@ async def _run_one(
     if agent is None:
         raise ValueError(f"未知子 Agent：'{spec.agent}'。已注册：{list(_get_sub_agents().keys())}")
 
-    # 把前置任务的结果作为 context 传入
-    context = {dep: prior_results[dep] for dep in spec.depends_on if dep in prior_results}
+    raw_context = {dep: prior_results[dep] for dep in spec.depends_on if dep in prior_results}
+    context, extra_tools = await _prepare_context(spec, raw_context, log)
 
     # depends_on / context_keys：排查"调度依赖是否正确、前置结果有没有注入"用——
     # 前者看规划的依赖边，后者看实际拿到的结果键（两者应一致，不一致说明前置任务失败被跳过）
     log.info("dispatch_task_start", agent=spec.agent, task_id=spec.id,
              depends_on=spec.depends_on, context_keys=list(context.keys()))
-    text, usage, metrics = await agent.run(task=spec.input, context=context or None)
+    text, usage, metrics = await agent.run(
+        task=spec.input, context=context or None, extra_tools=extra_tools,
+    )
     log.info("dispatch_task_done", agent=spec.agent, task_id=spec.id, result_chars=len(text))
     if on_task_done:
         # 在这里调用（_run_one 完成的时刻），而不是等 dispatch() 里整个波次的

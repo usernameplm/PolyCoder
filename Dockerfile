@@ -32,24 +32,21 @@ COPY pyproject.toml uv.lock ./
 # --no-dev 不装 dev 依赖组，如 pytest）
 RUN uv sync --frozen --no-install-project --no-dev
 
-# 再复制应用代码（代码改动时只需重新构建这一层，依赖层缓存有效）
-COPY . .
+# 在复制源码前把权重写入镜像。直接使用已同步的环境，避免 uv run 重新同步依赖。
+# 召回和重排分层，单独更换重排模型时仍能复用召回模型。
+RUN .venv/bin/python -c "from sentence_transformers import SentenceTransformer; \
+    SentenceTransformer('BAAI/bge-small-zh-v1.5')"
 
-# 把项目本身也装进环境（此时代码已就位）
-RUN uv sync --frozen --no-dev
-
-# 预下载模型权重进镜像层（层缓存，容器重建不重复下载；改 RERANK_MODEL 需同步改这里）
-# - bge-small-zh-v1.5（~100MB）：embedding 召回
-# - bge-reranker-base（~1.1GB）：Cross-Encoder 精排
-RUN uv run python -c "from sentence_transformers import SentenceTransformer, CrossEncoder; \
-    SentenceTransformer('BAAI/bge-small-zh-v1.5'); \
+# 与运行时 RERANK_MODEL 保持一致。
+RUN .venv/bin/python -c "from sentence_transformers import CrossEncoder; \
     CrossEncoder('BAAI/bge-reranker-base')"
+
+# 应用从 /app 直接导入，不打包安装。源码变更只需更新这一层和脚本权限。
+COPY . .
+RUN chmod +x entrypoint.sh
 
 # 暴露服务端口（声明意图，实际映射在 docker-compose.yml 里）
 EXPOSE 8002
 
-# 给启动脚本加执行权限
-RUN chmod +x entrypoint.sh
-
-# 启动命令
-ENTRYPOINT ["./entrypoint.sh"]
+# 仅启动脚本中的 uv run 跳过依赖同步，不影响 docker compose exec 单独运行测试。
+ENTRYPOINT ["env", "UV_NO_SYNC=1", "./entrypoint.sh"]

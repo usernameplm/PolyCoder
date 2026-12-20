@@ -61,5 +61,11 @@ class Settings(BaseSettings):
     rerank_model: str = "BAAI/bge-reranker-base"
     rerank_min_score: float = 0.3
 
+    # 依赖上下文压缩（14.15）：预算按下游任务计算，核心结论和代码块允许超出预算。
+    context_compaction_enabled: bool = False
+    context_budget_chars: int = 12000
+    context_min_chars_per_dep: int = 1500
+    context_compaction_use_relevance: bool = True
+
 # 全局单例——所有模块都 from core.config import settings 来使用
 settings = Settings()

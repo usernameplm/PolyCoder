@@ -2,14 +2,17 @@
 """
 SubAgent 基类。
 
-所有专家子 Agent 都继承这个类，只需要实现 system_prompt 和 run() 方法。
-run() 方法接收任务描述（字符串），返回处理结果（字符串）。
+专家子 Agent 提供 name、system_prompt 和可选工具，共用 run() 执行逻辑。
 """
 from abc import ABC, abstractmethod
 from agent_core.loop import run_agent_loop
 from agent_core.executor import ToolExecutor
+from coordinator.context_compactor import OUTPUT_CONVENTION
+from core.config import settings
+from core.metrics import SessionMetrics
 from providers.router import get_provider
 from providers.types import Usage
+from tools.base import BaseTool
 from tools.registry import ToolRegistry
 from skills import SKILL_INDEX, get_skill_guide_tool
 from observability.logging import logger
@@ -41,7 +44,13 @@ class SubAgent(ABC):
         """子 Agent 可用的工具列表（默认无工具，子类按需覆盖）。"""
         return []
 
-    async def run(self, task: str, context: dict | None = None, session_id: str | None = None) -> tuple[str, Usage]:
+    async def run(
+        self,
+        task: str,
+        context: dict[str, str] | None = None,
+        session_id: str | None = None,
+        extra_tools: list[BaseTool] | None = None,
+    ) -> tuple[str, Usage, SessionMetrics | None]:
         """
         执行任务。
 
@@ -49,10 +58,10 @@ class SubAgent(ABC):
             task    - 任务描述（自然语言）
             context - 前置任务的结果（由 dispatcher 注入）
             session_id - 会话标识（用于日志追踪）
+            extra_tools - 仅本次任务可用的工具，如前置产出回溯工具
 
         返回：
-            (任务结果文字, 本次调用的 Token 用量) —— Coordinator 需要汇总各子 Agent
-            的用量才能给 /ask 返回完整的 usage 统计（第 10 章记忆功能引入的需求）。
+            (任务结果文字, 本次调用的 Token 用量, 本次循环的会话指标)
         """
         log = logger.bind(agent=self.name, session_id=session_id) if session_id else logger.bind(agent=self.name)
         log.info("sub_agent_start", task=task[:80])
@@ -66,6 +75,8 @@ class SubAgent(ABC):
         # system prompt 末尾拼上常驻的技能索引表（只有 name + description，很短）。
         # 不再做 TF-IDF 搜索、也不预注入任何 Skill 全文——加载与否由 LLM 自己在循环里决定。
         system = f"{self.system_prompt}\n\n{SKILL_INDEX}" if SKILL_INDEX else self.system_prompt
+        if settings.context_compaction_enabled:
+            system = f"{system}\n\n{OUTPUT_CONVENTION}"
 
         provider = get_provider()
 
@@ -75,6 +86,8 @@ class SubAgent(ABC):
         registry = ToolRegistry()
         registry.register(get_skill_guide_tool())
         for tool in self.tools:
+            registry.register(tool)
+        for tool in extra_tools or []:
             registry.register(tool)
 
         executor = ToolExecutor(registry)
