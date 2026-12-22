@@ -10,7 +10,28 @@
 """
 
 import time
+from collections import Counter
 from dataclasses import dataclass, field
+from typing import Literal
+
+
+FailureCategory = Literal["spec_flaw", "misalignment", "verification_failure"]
+
+
+def classify_failure(
+    error: str = "",
+    result_text: str = "",
+    retried_then_succeeded: bool = False,
+    adopted_low_relevance: bool = False,
+) -> FailureCategory | None:
+    """15.13：只根据调用方确认的信号归类，无法判定时留空。"""
+    if "前置任务" in error or "MISSING_CONTEXT" in result_text:
+        return "spec_flaw"
+    if retried_then_succeeded:
+        return "misalignment"
+    if adopted_low_relevance:
+        return "verification_failure"
+    return None
 
 
 @dataclass
@@ -47,6 +68,8 @@ class TurnRecord:
     'max_tokens' → 达到 token 上限，回答被截断（通常是问题）
     """
 
+    failure_category: FailureCategory | None = None
+
 
 @dataclass
 class ToolRecord:
@@ -63,6 +86,8 @@ class ToolRecord:
 
     error: str = ""
     """如果失败，这里存错误信息。"""
+
+    failure_category: FailureCategory | None = None
 
 
 @dataclass
@@ -91,6 +116,9 @@ class SessionMetrics:
 
     _end_time: float | None = field(default=None, repr=False)
     """会话结束时间戳。会话跑完时调 mark_end() 冻结；未冻结时 total_duration_ms 用当前时刻。"""
+
+    dispatch_failures: list[FailureCategory] = field(default_factory=list)
+    """调度阶段被跳过的任务没有 LLM 轮次或工具调用，单独计数，避免虚增用量。"""
 
     def mark_end(self) -> None:
         """会话结束时调用一次，冻结端到端耗时。
@@ -161,6 +189,14 @@ class SessionMetrics:
         return [r.tool_name for r in self.tool_records]
 
     @property
+    def failure_counts(self) -> dict[FailureCategory, int]:
+        """按已归类的事件计数，不把同一工具失败再算作一轮失败。"""
+        counts = Counter(self.dispatch_failures)
+        counts.update(t.failure_category for t in self.turns if t.failure_category)
+        counts.update(r.failure_category for r in self.tool_records if r.failure_category)
+        return dict(counts)
+
+    @property
     def estimated_cost_usd(self) -> float:
         """按 self.model 的定价估算费用（USD）。
 
@@ -223,6 +259,8 @@ class SessionMetrics:
             for rec in self.tool_records:
                 status = "✓" if rec.success else "✗"
                 print(f"    {status} {rec.tool_name}  ({rec.duration_ms:.0f} ms)")
+        if failures := self.failure_counts:
+            print(f"  失败分类       : {failures}")
         print(divider)
 
     def to_dict(self) -> dict:
@@ -233,6 +271,7 @@ class SessionMetrics:
             "total_turns": len(self.turns),
             "total_tool_calls": self.total_tool_calls,
             "tool_names": self.tool_names_called,
+            "failure_counts": self.failure_counts,
             "total_input_tokens": self.total_input_tokens,
             "total_output_tokens": self.total_output_tokens,
             "cache_hit_rate": round(self.cache_hit_rate, 3),
@@ -258,6 +297,7 @@ def merge_metrics(session_id: str, question: str, parts: list[SessionMetrics]) -
     for part in parts:
         merged.turns.extend(part.turns)
         merged.tool_records.extend(part.tool_records)
+        merged.dispatch_failures.extend(part.dispatch_failures)
     starts = [p._start_time for p in parts]
     ends = [p._end_time for p in parts if p._end_time is not None]
     if starts:

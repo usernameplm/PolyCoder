@@ -20,7 +20,7 @@ Skills 系统、会话持久化、会话指标收集、飞书机器人与完整�
 | **专家子 Agent** | code_writer / code_reviewer / debugger / test_writer / knowledge_agent，各自带独立 system prompt 与工具集 |
 | **本地 RAG 知识库** | BM25（稀疏）+ 向量（bge-small-zh-v1.5 + Qdrant）双路召回 + RRF 融合 + Cross-Encoder（bge-reranker）重排；支持 txt/md/pdf/图片多模态解析，无关查询真拒答 |
 | **知识库热更新与上传** | `POST /kb/reload` 免重启重建索引，`POST /kb/upload` 网页上传入库，飞书 file/image 消息自动入库 |
-| **Skills 系统** | 7 个技能索引常驻 system prompt，LLM 在循环中用 `get_skill_guide` 工具按需加载 SKILL.md 全文 |
+| **Skills 系统** | 8 个技能的索引常驻 system prompt，LLM 用 `get_skill_guide` 按需加载全文；编写 Agent 评测时可加载 `agent-eval-authoring` |
 | **会话持久化** | JSONL 落盘 + Redis 缓存最近历史，支持多轮记忆与断点续传 |
 | **会话指标收集** | `core/metrics.py` 逐轮/逐工具埋点，汇总延迟、Token、Prompt Cache 命中率、按多 Provider 价目估算费用 |
 | **工作目录沙箱** | 所有工具与子 Agent 的文件操作限定在 `WORKSPACE` 内，禁止 `../` / 绝对路径穿越 |
@@ -261,6 +261,18 @@ uv run pytest          # asyncio_mode = auto，见 pyproject.toml
 | 端到端集成 | `test_agent_e2e.py` | 用户提问 → Agentic Loop → 工具调用 → 回答 + 指标收集全流程，需调用 LLM |
 
 > 前两层离线可跑；后两层调用真实 LLM，需在 `.env` 配置有效 API Key。
+
+### MAST 失败分类（15.13）
+
+`CoordinatorAgent.run()` 返回的 `result.metrics.failure_counts` 按事件计数。CLI 在有分类时打印汇总，
+`to_dict()` 始终包含 `failure_counts`，结构化日志用 `failure_category` 标记对应事件。
+
+- `spec_flaw`：前置依赖缺失、阻断或子 Agent 明确返回 `[MISSING_CONTEXT]`。跳过任务不增加 LLM 轮次。
+- `misalignment`：模型在下一轮重试同一工具并成功，只标记原失败调用，不自动重试。
+- `verification_failure`：最终答复按知识库 Skill 的格式引用了低于 `RERANK_MIN_SCORE` 的来源。正常检索已过滤这类结果，未命中或未采纳不计。
+
+无法判定的记录保留 `None`。运行 `uv run pytest tests/test_metrics.py tests/test_failure_classification.py`
+可使用模拟模型和检索结果验证分类，无需 API Key。
 
 ---
 

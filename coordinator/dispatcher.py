@@ -8,7 +8,7 @@ from typing import Callable
 from .context_compactor import compact_context
 from .planner import TaskSpec
 from core.config import settings
-from core.metrics import SessionMetrics
+from core.metrics import SessionMetrics, classify_failure
 from observability.logging import logger
 from observability.metrics import context_compaction_total, context_compaction_saved_chars_total
 from providers.types import Usage
@@ -62,10 +62,10 @@ async def dispatch(
     tasks: list[TaskSpec],
     session_id: str | None = None,
     on_task_done: Callable[[TaskSpec, str], None] | None = None,
-) -> tuple[dict[str, str], Usage, list]:
+) -> tuple[dict[str, str], Usage, list[SessionMetrics]]:
     """
     按拓扑顺序执行所有任务，返回
-    ({task_id: 结果文字} 的映射, 全部子任务汇总用量, 各子任务的 SessionMetrics 列表)。
+    ({task_id: 结果文字} 的映射, 全部子任务汇总用量, 子任务和调度阶段的指标列表)。
 
     算法（拓扑排序 + 波次并行）：
     1. 找出所有没有依赖的任务（入度为 0）→ 波次 1
@@ -83,8 +83,18 @@ async def dispatch(
     spec_by_id = {t.id: t for t in tasks}
     results: dict[str, str] = {}
     errors: dict[str, str] = {}
+    network_failures: set[str] = set()
     usages: list[Usage] = []
-    metrics_parts: list = []   # 各子任务的 SessionMetrics（15.6 供 Coordinator 合并）
+    metrics_parts: list[SessionMetrics] = []
+    dispatch_metrics = SessionMetrics(session_id or "anonymous", "任务调度")
+
+    def record_skip(tid: str, reason: str) -> None:
+        # 只传调度器生成的原因，不拿上游异常文本猜分类。网络故障导致的级联跳过不是规划缺陷。
+        errors[tid] = reason
+        category = None if tid in network_failures else classify_failure(error=reason)
+        if category:
+            dispatch_metrics.dispatch_failures.append(category)
+        log.warning("dispatch_task_skipped", task_id=tid, reason=reason, failure_category=category)
 
     # 依赖计数（入度）
     in_degree = {t.id: len(t.depends_on) for t in tasks}
@@ -112,19 +122,22 @@ async def dispatch(
                 None,
             )
             if failed_dep:
-                errors[tid] = f"前置任务 '{failed_dep}' 失败，跳过本任务"
-                log.warning("dispatch_task_skipped", task_id=tid, reason=errors[tid])
+                if failed_dep in network_failures:
+                    network_failures.add(tid)
+                record_skip(tid, f"前置任务 '{failed_dep}' 失败，跳过本任务")
             else:
                 runnable.append(spec)
 
         # 并行执行这一波次的所有任务
         if runnable:
-            coros = [_run_one(spec, results, log, on_task_done) for spec in runnable]
+            coros = [_run_one(spec, results, log, on_task_done, session_id) for spec in runnable]
             done = await asyncio.gather(*coros, return_exceptions=True)
 
             for spec, outcome in zip(runnable, done):
                 if isinstance(outcome, Exception):
                     errors[spec.id] = str(outcome)
+                    if isinstance(outcome, (TimeoutError, ConnectionError)):
+                        network_failures.add(spec.id)
                     log.error("dispatch_task_error", task_id=spec.id, agent=spec.agent, error=str(outcome))
                 else:
                     text, usage, metrics = outcome
@@ -141,6 +154,14 @@ async def dispatch(
                 in_degree[child_id] -= 1
                 if in_degree[child_id] == 0:
                     ready.append(child_id)
+
+    # 引用了不存在的任务或形成环时，这些节点根本不会进入 ready。
+    for tid in spec_by_id:
+        if tid not in results and tid not in errors:
+            record_skip(tid, "前置任务不存在或存在循环依赖")
+    if dispatch_metrics.dispatch_failures:
+        dispatch_metrics.mark_end()
+        metrics_parts.append(dispatch_metrics)
 
     return results, _sum_usage(usages), metrics_parts
 
@@ -176,6 +197,7 @@ async def _run_one(
     prior_results: dict[str, str],
     log=None,
     on_task_done: Callable[[TaskSpec, str], None] | None = None,
+    session_id: str | None = None,
 ) -> tuple[str, Usage, SessionMetrics | None]:
     """执行单个任务，把前置任务的结果注入 context。"""
     if log is None:
@@ -192,7 +214,7 @@ async def _run_one(
     log.info("dispatch_task_start", agent=spec.agent, task_id=spec.id,
              depends_on=spec.depends_on, context_keys=list(context.keys()))
     text, usage, metrics = await agent.run(
-        task=spec.input, context=context or None, extra_tools=extra_tools,
+        task=spec.input, context=context or None, extra_tools=extra_tools, session_id=session_id,
     )
     log.info("dispatch_task_done", agent=spec.agent, task_id=spec.id, result_chars=len(text))
     if on_task_done:

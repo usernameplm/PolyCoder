@@ -7,15 +7,41 @@
 检索策略不写死在 system_prompt，而是放在 skills/knowledge-base-rag.md 里，
 由 LLM 在循环中用 get_skill_guide 按需加载（和团队规范 Skill 同一套机制）。
 """
-from .base import SubAgent
-from tools.builtin.knowledge_base import KnowledgeBaseTool, get_kb_tool
+import json
+from collections.abc import Iterator
+
 from core.config import settings
+from core.metrics import FailureCategory, classify_failure
+from providers.types import Message, ToolResultBlock, ToolUseBlock
+from .base import SubAgent
+
+
+def _search_hits(messages: tuple[Message, ...]) -> Iterator[dict]:
+    """按调用 ID 匹配知识库返回，排除其他工具的输出和检索未命中。"""
+    kb_calls: set[str] = set()
+    for message in messages:
+        for block in message.content:
+            if isinstance(block, ToolUseBlock) and block.name == "search_knowledge_base":
+                kb_calls.add(block.id)
+            if not isinstance(block, ToolResultBlock) or block.is_error or block.tool_use_id not in kb_calls:
+                continue
+            try:
+                data = json.loads(block.content)
+            except ValueError:
+                continue
+            if not isinstance(data, dict) or data.get("found") is not True:
+                continue
+            hits = data.get("results")
+            if isinstance(hits, list):
+                yield from (hit for hit in hits if isinstance(hit, dict))
 
 
 class KnowledgeAgent(SubAgent):
 
     def __init__(self, kb_dir: str = "knowledge_base",
                  qdrant_url: str | None = None):
+        from tools.builtin.knowledge_base import KnowledgeBaseTool, get_kb_tool
+
         # kb_dir / qdrant_url 可注入，方便测试时换成 tests/fixtures 下的测试知识库、
         # 或走 ":memory:" 免 Docker（15.10/15.11）。
         # 默认读 settings.qdrant_url（.env / .env.docker 里配的），本地是 localhost、
@@ -59,3 +85,24 @@ class KnowledgeAgent(SubAgent):
         # 只需挂 search_knowledge_base；get_skill_guide 由 SubAgent.run() 恒定注入（见 9.5）。
         # 返回 __init__ 里缓存的同一个实例，不要在这里 new（否则索引每次重建）。
         return [self._kb_tool]
+
+    def classify_answer(self, text: str, messages: tuple[Message, ...]) -> FailureCategory | None:
+        """只检查最终答复按 knowledge-base-rag 约定引用的来源，不把召回或拒答当成采纳。"""
+        if "（来自 " not in text:
+            return None
+        answer = text.replace("`", "")
+        scores: dict[tuple[str, str], float] = {}
+        for hit in _search_hits(messages):
+            source, path, score = hit.get("source"), hit.get("title_path"), hit.get("rerank_score")
+            if not isinstance(source, str) or not isinstance(path, str) or not source or not path:
+                continue
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                continue
+            if f"（来自 {source} 的《{path}》）" in answer or f"（来自 {source} 的 {path}）" in answer:
+                # 改写查询后同一来源可能已得到更强的证据。
+                key = source, path
+                scores[key] = max(scores.get(key, 0.0), score)
+
+        # 正常检索已过滤阈值以下的片段；仅当低分片段真正被引用时才报警。
+        adopted_low = any(s < settings.rerank_min_score for s in scores.values())
+        return classify_failure(adopted_low_relevance=adopted_low)

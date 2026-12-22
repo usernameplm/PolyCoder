@@ -20,9 +20,9 @@ from providers.types import (
     Message, ToolDefinition, TextBlock, ToolUseBlock,
     ContentBlock, MessageStop, TextDelta, Usage,
 )
-from core.metrics import SessionMetrics, TurnRecord, ToolRecord
+from core.metrics import FailureCategory, SessionMetrics, TurnRecord, ToolRecord, classify_failure
 from .state import LoopState
-from .executor import ToolExecutor
+from .executor import ToolExecutor, invalid_arguments, is_retry_of
 from .context import should_compress, compress_messages
 from observability.logging import logger
 from observability.tracing import tracer
@@ -57,6 +57,7 @@ async def run_agent_loop(
     initial_messages: list[Message] | None = None,
     session_id: str | None = None,
     agent_name: str | None = None,
+    classify_answer: Callable[[str, tuple[Message, ...]], FailureCategory | None] | None = None,
 ) -> LoopResult:
     """
     Agentic Loop 主函数。
@@ -76,6 +77,7 @@ async def run_agent_loop(
         agent_name    调用方的 Agent 名字（如 code_reviewer/debugger），传入后
                       作为 span 名字，让 Tempo trace 树能区分是哪个子 Agent，
                       不传则退回通用的 "agent_loop"
+        classify_answer 由子 Agent 根据最终答复和本次调用历史判断领域特有的失败。
 
     返回：
         LoopResult 包含最终文字、用量统计、轮次数、终止原因
@@ -94,6 +96,7 @@ async def run_agent_loop(
         question=prompt,
         model=provider.model_name,
     )
+    previous_failure: tuple[ToolUseBlock, ToolRecord] | None = None
 
     # ── 主循环 ─────────────────────────────────────────────────────────────────
     with tracer.start_as_current_span(agent_name or "agent_loop") as loop_span:
@@ -220,6 +223,17 @@ async def run_agent_loop(
             if not tool_calls:
                 # 没有工具调用 → LLM 给出了最终答案，Loop 结束
                 final_text = "".join(text_chunks)
+                # 只认答复开头的协议标记，不扫描代码示例、工具返回或中间推理。
+                category = None
+                if final_text.lstrip().startswith(("[MISSING_CONTEXT]", "MISSING_CONTEXT")):
+                    category = classify_failure(result_text=final_text)
+                elif classify_answer is not None:
+                    category = classify_answer(final_text, state.messages)
+                if category:
+                    _metrics.turns[-1].failure_category = category
+                    log.warning("agent_answer_failure", agent=agent_name,
+                                turn=_metrics.turns[-1].turn_index, failure_category=category)
+
                 if not final_text.strip():
                     # 空结果告警：常见原因是响应被 max_tokens 截断（推理模型的 thinking
                     # 块吃光预算、正文一个字都没出），或 Provider 侧异常返回空内容。
@@ -274,15 +288,34 @@ async def run_agent_loop(
             async def _timed_execute(tc: ToolUseBlock):
                 t0 = time.time()
                 result_block = (await executor.execute_all([tc]))[0]
+                # 部分内置工具按 BaseTool 约定返回错误字符串而非抛异常。
+                # 仅在参数确有错配时采信该前缀，不改传回模型的消息。
+                failed = result_block.is_error or (
+                    result_block.content.startswith("错误：") and bool(invalid_arguments(tc, tools))
+                )
                 _metrics.tool_records.append(ToolRecord(
                     tool_name=tc.name,
                     duration_ms=(time.time() - t0) * 1000,
-                    success=not result_block.is_error,
-                    error="" if not result_block.is_error else result_block.content[:200],
+                    success=not failed,
+                    error=result_block.content[:200] if failed else "",
                 ))
                 return result_block
 
             tool_results = list(await asyncio.gather(*[_timed_execute(tc) for tc in tool_calls]))
+
+            # 重试由模型在下一轮发起。仅关联相邻的两次单工具调用，避免把并行成功当成重试。
+            # 归类的是原失败记录；成功调用、所在轮次均不重复计数。
+            if len(tool_calls) == 1:
+                call, record = tool_calls[0], _metrics.tool_records[-1]
+                if (record.success and previous_failure and not tool_results[0].content.startswith("错误：")
+                        and is_retry_of(previous_failure[0], call, tools)):
+                    failed_record = previous_failure[1]
+                    failed_record.failure_category = classify_failure(retried_then_succeeded=True)
+                    log.warning("tool_retry_succeeded", agent=agent_name, tool_name=call.name,
+                                failure_category=failed_record.failure_category)
+                previous_failure = None if record.success else (call, record)
+            else:
+                previous_failure = None
 
             # [构建] 下一轮的消息历史
             # 协议要求：

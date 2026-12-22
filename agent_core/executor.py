@@ -9,8 +9,38 @@ ToolExecutor 用 asyncio.gather() 并行执行，比串行快很多。
 这样 LLM 能看到错误信息并决定如何继续（重试、换工具、或告知用户）。
 """
 import asyncio
-from providers.types import ToolUseBlock, ToolResultBlock
+from providers.types import ToolDefinition, ToolUseBlock, ToolResultBlock
 from observability.tracing import tracer
+
+
+def invalid_arguments(call: ToolUseBlock, tools: list[ToolDefinition] | None) -> set[str]:
+    """只用于识别重试前后的参数错配；不拦截调用，也不替模型重试。"""
+    schema = next((t.input_schema for t in tools or [] if t.name == call.name), {})
+    invalid = {key for key in schema.get("required", []) if key not in call.input or call.input[key] == ""}
+    for key, value in call.input.items():
+        rule = schema.get("properties", {}).get(key, {})
+        if rule.get("type") == "integer" and type(value) is not int:
+            invalid.add(key)
+        if rule.get("type") == "string" and not isinstance(value, str):
+            invalid.add(key)
+        if "enum" in rule and value not in rule["enum"]:
+            invalid.add(key)
+    return invalid
+
+
+def is_retry_of(previous: ToolUseBlock, current: ToolUseBlock, tools: list[ToolDefinition] | None) -> bool:
+    """同名不代表重试（例如读了另一个文件）：必须原样重试或只修正错误参数。"""
+    if previous.name != current.name:
+        return False
+    if previous.input == current.input:
+        return True
+    invalid = invalid_arguments(previous, tools)
+    if not invalid or invalid_arguments(current, tools):
+        return False
+    return (
+        {k: v for k, v in previous.input.items() if k not in invalid}
+        == {k: v for k, v in current.input.items() if k not in invalid}
+    )
 
 
 class ToolExecutor:

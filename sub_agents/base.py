@@ -9,9 +9,9 @@ from agent_core.loop import run_agent_loop
 from agent_core.executor import ToolExecutor
 from coordinator.context_compactor import OUTPUT_CONVENTION
 from core.config import settings
-from core.metrics import SessionMetrics
+from core.metrics import FailureCategory, SessionMetrics
 from providers.router import get_provider
-from providers.types import Usage
+from providers.types import Message, Usage
 from tools.base import BaseTool
 from tools.registry import ToolRegistry
 from skills import SKILL_INDEX, get_skill_guide_tool
@@ -44,6 +44,10 @@ class SubAgent(ABC):
         """子 Agent 可用的工具列表（默认无工具，子类按需覆盖）。"""
         return []
 
+    def classify_answer(self, text: str, messages: tuple[Message, ...]) -> FailureCategory | None:
+        """子类仅在有明确证据时给最终轮次归类。"""
+        return None
+
     async def run(
         self,
         task: str,
@@ -74,7 +78,13 @@ class SubAgent(ABC):
 
         # system prompt 末尾拼上常驻的技能索引表（只有 name + description，很短）。
         # 不再做 TF-IDF 搜索、也不预注入任何 Skill 全文——加载与否由 LLM 自己在循环里决定。
-        system = f"{self.system_prompt}\n\n{SKILL_INDEX}" if SKILL_INDEX else self.system_prompt
+        system = (
+            f"{self.system_prompt}\n\n"
+            "如果缺少完成本任务必需的上游任务产出，且无法通过工具获取，请在回复开头输出 "
+            "[MISSING_CONTEXT]，简述缺少什么并停止。正常的检索未命中或工具故障不使用此标记。"
+        )
+        if SKILL_INDEX:
+            system = f"{system}\n\n{SKILL_INDEX}"
         if settings.context_compaction_enabled:
             system = f"{system}\n\n{OUTPUT_CONVENTION}"
 
@@ -106,6 +116,7 @@ class SubAgent(ABC):
             max_tokens=16384,
             session_id=session_id,
             agent_name=self.name,
+            classify_answer=self.classify_answer,
         )
 
         log.info("sub_agent_done", result_chars=len(result.text))

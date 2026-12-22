@@ -7,7 +7,7 @@ SessionMetrics 单元测试。
 """
 
 import time
-from core.metrics import SessionMetrics, TurnRecord, ToolRecord, merge_metrics
+from core.metrics import SessionMetrics, TurnRecord, ToolRecord, classify_failure, merge_metrics
 
 
 def make_turn(
@@ -213,3 +213,42 @@ def test_merge_metrics_takes_first_model():
     p2 = make_metrics(); p2.model = "claude-sonnet-4-6"; p2.mark_end()
     merged = merge_metrics("s1", "q", [p1, p2])
     assert merged.model == "deepseek-v4-pro"
+
+
+def test_classify_failure_uses_only_explicit_signals():
+    assert classify_failure(error="前置任务 't1' 失败，跳过本任务") == "spec_flaw"
+    assert classify_failure(result_text="[MISSING_CONTEXT] 缺少规范") == "spec_flaw"
+    assert classify_failure(retried_then_succeeded=True) == "misalignment"
+    assert classify_failure(adopted_low_relevance=True) == "verification_failure"
+    assert classify_failure(error="网络超时") is None
+    assert classify_failure(result_text="未找到相关内容") is None
+    assert classify_failure() is None
+
+
+def test_unclassified_records_keep_report_quiet(capsys):
+    metrics = make_metrics()
+    metrics.turns.append(make_turn())
+    metrics.tool_records.append(ToolRecord("read_file", 10, False, "文件不存在"))
+    assert metrics.turns[0].failure_category is None
+    assert metrics.tool_records[0].failure_category is None
+    assert metrics.to_dict()["failure_counts"] == {}
+    metrics.print_report()
+    assert "失败分类" not in capsys.readouterr().out
+
+
+def test_failure_counts_merge_and_report(capsys):
+    first, second = make_metrics(), make_metrics()
+    turn = make_turn()
+    turn.failure_category = "verification_failure"
+    first.turns.append(turn)
+    first.tool_records.append(ToolRecord("read_file", 10, False, failure_category="misalignment"))
+    second.tool_records.append(ToolRecord("write_file", 20, False, failure_category="misalignment"))
+    second.dispatch_failures.append("spec_flaw")
+
+    merged = merge_metrics("s", "question", [first, second])
+    expected = {"verification_failure": 1, "misalignment": 2, "spec_flaw": 1}
+    assert merged.failure_counts == merged.to_dict()["failure_counts"] == expected
+    merged.print_report()
+    report = capsys.readouterr().out
+    assert "失败分类" in report
+    assert all(name in report for name in expected)
