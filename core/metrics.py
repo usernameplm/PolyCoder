@@ -18,6 +18,11 @@ from typing import Literal
 FailureCategory = Literal["spec_flaw", "misalignment", "verification_failure"]
 
 
+def is_missing_context(text: str) -> bool:
+    """15.13 归类和 16.1 重规划共用的答复协议，正文中的示例不算。"""
+    return text.lstrip().startswith(("[MISSING_CONTEXT]", "MISSING_CONTEXT"))
+
+
 def classify_failure(
     error: str = "",
     result_text: str = "",

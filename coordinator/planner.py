@@ -145,6 +145,11 @@ def _parse_plan(text: str, log=None) -> tuple[list[TaskSpec], str | None]:
     if not tasks_raw:
         return [], direct_reply or text.strip()
 
+    # 无效补丁也已经花费了 Token。按空计划返回，让调用方保留本次用量并安全兜底。
+    if not isinstance(tasks_raw, list) or not all(isinstance(t, dict) for t in tasks_raw):
+        log.warning("planner_invalid_tasks")
+        return [], text.strip()
+
     specs = [
         TaskSpec(
             id=t.get("id", f"t{i}"),

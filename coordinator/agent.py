@@ -4,13 +4,14 @@ from asyncio import Queue
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
-from .planner import make_plan
+from .planner import TaskSpec, make_plan
 from .dispatcher import dispatch, _sum_usage
 from observability.logging import logger
 from observability.tracing import tracer
 from persistence.session_store import SessionStore
 from persistence.redis_client import create_redis_client
 from providers.types import Message, Usage
+from core.config import settings
 from core.metrics import SessionMetrics, merge_metrics
 
 # 会话存储：JSONL 落盘 + Redis 缓存最近历史（第 10 章）。与 agent/agent.py 用的是
@@ -35,6 +36,10 @@ class AskResult:
 
 class CoordinatorAgent:
     """主协调 Agent：接收用户请求，规划任务，分发执行，聚合结果。"""
+
+    def __init__(self, *, allow_replan: bool | None = None, max_replans: int | None = None):
+        self.allow_replan = settings.allow_replan if allow_replan is None else allow_replan
+        self.max_replans = settings.max_replans if max_replans is None else max_replans
 
     async def run(self, user_request: str, session_id: str | None = None) -> AskResult:
         # 根 span：把整个请求（规划 + 分发给所有子 agent）串成一条 trace，
@@ -66,13 +71,23 @@ class CoordinatorAgent:
                          agents=[t.agent for t in tasks],
                          task_ids=[t.id for t in tasks])
 
-                # 第二步：分发执行
-                results, dispatch_usage, dispatch_metrics = await dispatch(tasks, session_id=session_id)
+                # 补丁可能新增任务或改派专家；记录真正交付的节点，不修改原计划。
+                delivered: list[TaskSpec] = []
+
+                def record_done(spec: TaskSpec, _text: str):
+                    delivered.append(spec)
+
+                results, dispatch_usage, dispatch_metrics = await dispatch(
+                    tasks, session_id=session_id, user_request=user_request,
+                    allow_replan=self.allow_replan, max_replans=self.max_replans,
+                    on_task_done=record_done if self.allow_replan else None,
+                )
                 usages.append(dispatch_usage)
                 metrics_parts.extend(dispatch_metrics)
 
-                # 第三步：聚合结果
-                text = _aggregate(tasks, results)
+                # 未发生替换时仍按原计划顺序聚合；补丁生效后按实际完成顺序交付。
+                changed = results.keys() - {t.id for t in tasks}
+                text = _aggregate(delivered if changed else tasks, results)
 
             if session_id is not None:
                 await _store.append_message(session_id, "assistant", text)
@@ -114,20 +129,25 @@ class CoordinatorAgent:
                 queue.put_nowait(text)
 
             async def run_loop():
-                if direct_reply is not None:
-                    emit(direct_reply)
-                elif tasks:
-                    def on_task_done(spec, text):
-                        emit(f"**[{spec.agent}]**\n{text}\n\n---\n\n")
+                try:
+                    if direct_reply is not None:
+                        emit(direct_reply)
+                    elif tasks:
+                        def on_task_done(spec, text):
+                            emit(f"**[{spec.agent}]**\n{text}\n\n---\n\n")
 
-                    await dispatch(tasks, session_id=session_id, on_task_done=on_task_done)
-                else:
-                    emit("无法理解请求，请提供更多信息。")
+                        await dispatch(
+                            tasks, session_id=session_id, on_task_done=on_task_done, user_request=user_request,
+                            allow_replan=self.allow_replan, max_replans=self.max_replans,
+                        )
+                    else:
+                        emit("无法理解请求，请提供更多信息。")
 
-                if session_id is not None:
-                    await _store.append_message(session_id, "assistant", "".join(collected))
-
-                queue.put_nowait(None)
+                    if session_id is not None:
+                        await _store.append_message(session_id, "assistant", "".join(collected))
+                finally:
+                    # 出错也要唤醒消费者，由下方 await loop_task 传播异常。
+                    queue.put_nowait(None)
 
             loop_task = asyncio.create_task(run_loop())
 

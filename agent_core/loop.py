@@ -20,7 +20,9 @@ from providers.types import (
     Message, ToolDefinition, TextBlock, ToolUseBlock,
     ContentBlock, MessageStop, TextDelta, Usage,
 )
-from core.metrics import FailureCategory, SessionMetrics, TurnRecord, ToolRecord, classify_failure
+from core.metrics import (
+    FailureCategory, SessionMetrics, TurnRecord, ToolRecord, classify_failure, is_missing_context,
+)
 from .state import LoopState
 from .executor import ToolExecutor, invalid_arguments, is_retry_of
 from .context import should_compress, compress_messages
@@ -225,7 +227,7 @@ async def run_agent_loop(
                 final_text = "".join(text_chunks)
                 # 只认答复开头的协议标记，不扫描代码示例、工具返回或中间推理。
                 category = None
-                if final_text.lstrip().startswith(("[MISSING_CONTEXT]", "MISSING_CONTEXT")):
+                if is_missing_context(final_text):
                     category = classify_failure(result_text=final_text)
                 elif classify_answer is not None:
                     category = classify_answer(final_text, state.messages)

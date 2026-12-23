@@ -1,6 +1,7 @@
 # core/config.py
 # 统一读取所有配置——整个项目只从这里拿配置，修改 .env 立刻生效。
 
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
@@ -66,6 +67,10 @@ class Settings(BaseSettings):
     context_budget_chars: int = 12000
     context_min_chars_per_dep: int = 1500
     context_compaction_use_relevance: bool = True
+
+    # 16.1 局部重规划：默认关闭，次数上限按请求而非按任务计算。
+    allow_replan: bool = False
+    max_replans: int = Field(default=1, ge=0)
 
 # 全局单例——所有模块都 from core.config import settings 来使用
 settings = Settings()

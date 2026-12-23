@@ -151,6 +151,10 @@ VISION_CAPABLE=false
 RERANK_MODEL=BAAI/bge-reranker-base
 RERANK_MIN_SCORE=0.3
 
+# Coordinator 局部重规划（16.1，默认关闭；次数上限按一次用户请求计算）
+ALLOW_REPLAN=false
+MAX_REPLANS=1
+
 # 工作目录沙箱：所有工具/子 Agent 的文件操作限定在此目录内
 WORKSPACE=./workspace
 
@@ -170,6 +174,18 @@ FEISHU_APP_SECRET=
 
 APP_PORT=8002
 ```
+
+### DAG 局部重规划（16.1）
+
+设置 `ALLOW_REPLAN=true` 并重启服务，或在 Python 中使用 `CoordinatorAgent(allow_replan=True)`。
+每波任务结束后，调度器用规则检查 `[MISSING_CONTEXT]` 和依赖阻断，只有命中才再次调用规划模型。
+例如审查任务漏掉了对知识库任务的依赖，调度器会复用已查到的规范，只修正审查和受影响的下游。
+正常的 `NEEDS_FIX`、检索未命中和网络超时不触发重规划。
+
+`MAX_REPLANS` 默认 `1`，设为 `0` 即关闭。空计划、非法补丁和规划调用异常也消耗一次机会。
+成功时日志记录 `dispatch_replanned`；补丁无效或次数用尽时报告未完成的任务，其余分支继续执行。
+重规划用量计入请求总量，SSE 不会提前推送待替换的缺上下文答复。
+可用 `uv run pytest tests/test_replan.py -q` 离线验证，无需真实模型或 API Key。
 
 ---
 
