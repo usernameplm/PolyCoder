@@ -7,6 +7,7 @@ Skills 系统、会话持久化、会话指标收集、飞书机器人与完整�
 
 > 设计文档见 `../docs/PolyCoder/Multi-Agent项目复现完整指南(v2-完整版).md`；
 > RAG 重排改造与第 15 章自动化测试的专项文档亦在同目录。
+> 桌面端「双击即用」打包仍为待做，见同目录 `PolyCoder-Desktop-Sidecar打包设计(待做).md` 与指南 16.20。
 
 ## PolyCoder Desktop（第 16 章）
 
@@ -81,6 +82,8 @@ uv run --no-project --python 3.14 --with-requirements desktop_api/requirements.t
 在 `apps/desktop` 执行 `npm run build` 检查前端，`npm run tauri -- build` 生成当前平台安装包。
 图标源为 `app-icon.svg`，可用 `npm run tauri -- icon app-icon.svg` 更新。安装包只含桌面壳和前端，
 **不内置 Python 后端、模型或密钥**；发行签名与公证需要另外配置。
+把后端打进安装包、双击后自动启动并配对，记在指南 **16.20** 和
+`../docs/PolyCoder/PolyCoder-Desktop-Sidecar打包设计(待做).md`，目前仍为待做。
 
 ```bash
 # 项目根目录，无需真实模型、飞书账号或监控服务
