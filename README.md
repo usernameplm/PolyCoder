@@ -8,13 +8,95 @@ Skills 系统、会话持久化、会话指标收集、飞书机器人与完整�
 > 设计文档见 `../docs/PolyCoder/Multi-Agent项目复现完整指南(v2-完整版).md`；
 > RAG 重排改造与第 15 章自动化测试的专项文档亦在同目录。
 
+## PolyCoder Desktop（第 16 章）
+
+### 先体验离线工作台
+
+需要 Node.js 22.12+、npm 和 uv。以下命令从包含 `pyproject.toml` 的项目根目录执行。
+
+```bash
+cd apps/desktop
+npm ci
+npm run demo
+```
+
+首次安装需要下载依赖；演示本身不需要模型密钥、Redis、Docker 或 Torch。打开
+<http://127.0.0.1:1420> 或已构建的 **PolyCoder Desktop**，输入终端生成的本次配对码。
+打开 `src/page.py`，点 **填入示例需求 → 发起任务**。查看依赖图、泳道与输出，比较原文和候选；
+试试拒绝、接受或撤销。固定示例只处理 `return items[:limit]`，不会理解任意自然语言。
+演示目录是临时副本，Ctrl+C 退出后删除。若已设置 `PC_DESKTOP_TOKEN`，使用自己的值，不会打印它。
+
+### 绑定本地项目
+
+先停止演示。终端 A 在项目根目录运行桌面后端；将目录换成自己的授权范围：
+
+```bash
+# 使用项目完整环境，按需加 --live。未指定 live 且 PC_DESKTOP_MODE 未设置时默认 mock。
+uv run python -m desktop_api --root /path/to/project --live
+
+# 或用不含 RAG 依赖的轻量环境（这里以 OpenAI 兼容 SDK 为例）
+uv run --no-project --python 3.14 --with-requirements desktop_api/requirements.txt \
+  --with openai python -m desktop_api --root /path/to/project --live
+```
+
+轻量模式按所选 Provider 把 `openai` 替换为 `anthropic` 或 `google-generativeai`；模型配置仍来自
+`core/config.py`。需要导出链路时另装 `opentelemetry-exporter-otlp-proto-grpc`。终端 B 在
+`apps/desktop/` 下运行 `npm run dev`（浏览器）或 `npm run tauri -- dev`（原生开发窗口），两者
+共用 1420 端口，不要同时启动。已经安装桌面应用时只需后端。
+
+- 桌面服务只监听 `127.0.0.1:8016`，与 `main:app` 的 8002 端口分开。也可用进程环境变量
+  `PC_DESKTOP_ROOT`、`PC_DESKTOP_TOKEN`（至少 32 个可打印 ASCII 字符）、`PC_DESKTOP_MODE=mock|live`
+  启动 `uv run uvicorn desktop_api.server:from_env --factory --host 127.0.0.1 --port 8016 --workers 1`。
+  **不要把 `PC_*` 放进通用 `.env`、`VITE_*` 或 Git。**
+- 一进程一个可信项目。只枚举 `src/`、`tests/` 下最多 500 个 `.py/.ts/.tsx/.css/.json/.md` 文件。
+  支持 UTF-8 无 BOM、LF、≤64 KiB；不接受链接、二进制或任意路径。新增文件后需重启服务。
+- 手动保存直接写盘。真实模型每次需明确授权，发送的是**选中文件全文**和任务需求；桌面专家只能读
+  快照、使用技能和依赖回溯，只有 `code_writer` 能通过 `propose_file` 暂存候选。接受和撤销前
+  都要核对磁盘版本，冲突返回 409。版本检查不是跨进程文件锁，请勿与其他写入程序并发操作。
+- 一次执行一个请求，保留 32 次运行和每次最近 200 条事件，重启后不保留历史或撤销记录。
+  断开查看不会取消任务；停止执行不保证远端模型已停止计费。Python 候选只做语法检查，
+  **不自动运行测试**。xterm 是只读输出；不开放任意终端命令、多文件写入或跨端会话同步。
+
+### 统一监控中心（16.18）
+
+左栏 **监控中心** 使用 React + ECharts，按渠道和时间窗口展示运行概览、模型与费用、
+多 Agent 协作、日志与链路。离开页面保留工作台草稿和执行订阅。只读授权独立于文件配对。
+
+- 8002 的 `/metrics` 是 `pc_*` 统一采集点。Web/REST、原 `/ask/stream` 和飞书在执行边界记录；
+  桌面 `live` 和 CLI 向 `127.0.0.1:8002/internal/pc-observe` 发送租约和终态摘要。桌面 `mock`、
+  SSE 重连和审批不计数。旧 `agent_*` 指标保留，不与新计数相加。
+- 分别为 `PC_INGEST_DESKTOP`（8002 和桌面）及 `PC_INGEST_CLI`（8002 和 CLI）配置两把不同的随机
+  密钥，未配置则不上报。启动 Compose 前先在宿主机导出；8002 使用单 worker，去重窗口至多
+  一小时或一万项。服务不可用时仍可执行任务，监控不作为计费凭证。
+- 在 8016 进程设置单独的 `PC_MONITOR_READ_TOKEN`。以上密钥各自至少 32 个 ASCII 字符。
+  `PC_PROM_URL`、`PC_LOKI_URL`、`PC_TEMPO_URL` 默认指向本机 9090、3100、3200 端口。
+  桌面和 CLI 用 `PC_OTLP_ENDPOINT=http://127.0.0.1:4317` 导出跨度；主服务使用原有 OTLP 设置。
+  Promtail 使用 Compose 的 `agent` 服务标签筛选 `pc_run_finished`。Grafana Explore 仍在 3000 端口。
+- `GET /desktop/v1/monitor/{overview,logs,traces/{id}}` 需要配对 Bearer 及 `X-PC-Monitor`；
+  只允许预定义查询，不向页面转交数据源凭证。仅适合本机单用户，底层服务应放在可信网络。
+
+### 构建与测试
+
+原生壳需要 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/) 和 Rust stable。
+在 `apps/desktop` 执行 `npm run build` 检查前端，`npm run tauri -- build` 生成当前平台安装包。
+图标源为 `app-icon.svg`，可用 `npm run tauri -- icon app-icon.svg` 更新。安装包只含桌面壳和前端，
+**不内置 Python 后端、模型或密钥**；发行签名与公证需要另外配置。
+
+```bash
+# 项目根目录，无需真实模型、飞书账号或监控服务
+uv run --no-project --python 3.14 --with-requirements desktop_api/requirements.txt \
+  --with pytest --with pytest-asyncio --with python-multipart \
+  python -m pytest -q tests/test_desktop*.py tests/test_metrics.py \
+  tests/test_failure_classification.py tests/test_context_compactor.py tests/test_replan.py
+```
+
 ---
 
 ## 核心特性
 
 | 能力 | 说明 |
 |------|------|
-| **多 Provider 统一接入** | 改一行 `LLM_PROVIDER` 即可切换 Anthropic / OpenAI-compat（含 Ollama、DeepSeek、vLLM、Azure）/ Gemini，无需改代码、无 Node.js 依赖；视觉调用可独立指定 Provider/模型 |
+| **多 Provider 统一接入** | 改一行 `LLM_PROVIDER` 即可切换 Anthropic / OpenAI-compat（含 Ollama、DeepSeek、vLLM、Azure）/ Gemini，Python 引擎无需 Node.js；视觉调用可独立指定 Provider/模型 |
 | **自实现 Agentic Loop** | `while` 主循环状态机，工具调用检测 → 并行执行 → 结果回填，每一轮状态可读可调试 |
 | **Coordinator 编排** | 主 Agent 只负责规划任务 DAG、分发给专家子 Agent、聚合结果（`/ask`、CLI 均走此架构） |
 | **专家子 Agent** | code_writer / code_reviewer / debugger / test_writer / knowledge_agent，各自带独立 system prompt 与工具集 |
@@ -77,6 +159,9 @@ Skills 系统、会话持久化、会话指标收集、飞书机器人与完整�
 | `persistence/` | 会话持久化：`session_store.py`（JSONL）+ `redis_client.py` |
 | `observability/` | 日志 / 指标 / 链路追踪（`logging.py` / `metrics.py` / `tracing.py`） |
 | `feishu/` | 飞书 WebSocket 机器人接入（含文件/图片消息自动入库） |
+| `apps/desktop/` | React + Monaco 工作台、ECharts 监控中心与 Tauri 桌面壳 |
+| `desktop_api/` | 受限单文件工作区、快照 SSE、候选审批和监控只读代理 |
+| `pc_monitor/` | 统一渠道统计、跨进程摘要接收和 Prometheus 指标 |
 | `tests/` | 四层自动化测试（metrics / rag / tool_accuracy / e2e） |
 
 ---
@@ -151,7 +236,7 @@ VISION_CAPABLE=false
 RERANK_MODEL=BAAI/bge-reranker-base
 RERANK_MIN_SCORE=0.3
 
-# Coordinator 局部重规划（16.1，默认关闭；次数上限按一次用户请求计算）
+# Coordinator 局部重规划（17.1，默认关闭；次数上限按一次用户请求计算）
 ALLOW_REPLAN=false
 MAX_REPLANS=1
 
@@ -175,7 +260,7 @@ FEISHU_APP_SECRET=
 APP_PORT=8002
 ```
 
-### DAG 局部重规划（16.1）
+### DAG 局部重规划（17.1）
 
 设置 `ALLOW_REPLAN=true` 并重启服务，或在 Python 中使用 `CoordinatorAgent(allow_replan=True)`。
 每波任务结束后，调度器用规则检查 `[MISSING_CONTEXT]` 和依赖阻断，只有命中才再次调用规划模型。

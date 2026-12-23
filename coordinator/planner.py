@@ -8,6 +8,7 @@ from providers.router import get_provider
 from providers.types import Message, TextBlock, Usage
 from dataclasses import dataclass, field
 from observability.logging import logger
+from pc_monitor import meter
 
 
 @dataclass
@@ -109,6 +110,7 @@ async def make_plan(
         stop_reason=response.stop_reason or "end_turn",
     ))
     metrics.mark_end()
+    meter.part(metrics)
 
     raw_text = ""
     for block in response.content:

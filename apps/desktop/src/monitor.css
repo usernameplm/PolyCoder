@@ -1,0 +1,48 @@
+.monitor {
+  flex: 1; min-height: 0; overflow: auto;
+  padding: 22px clamp(14px, 3.8vw, 72px) 36px;
+}
+.monitor .filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.monitor .monitor-title { margin-bottom: 22px; }
+.monitor .monitor-title > svg { color: var(--accent); width: 25px; height: 25px; }
+.monitor a { color: var(--accent); display: inline-flex; align-items: center; gap: 4px; font-size: 13px; text-decoration: none; }
+.monitor a:hover { text-decoration: underline; }
+.monitor select { font-size: 13px; padding: 6px 10px; min-height: 34px; }
+.monitor code { overflow-wrap: anywhere; }
+.monitor form {
+  max-width: 436px; margin: clamp(20px, 11vh, 120px) auto; padding: 32px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+}
+.monitor form > svg { height: 25px; width: 25px; color: var(--accent); margin-bottom: 10px; }
+.monitor form h2 { font-size: 20px; }
+.monitor form p { margin: 10px 0 20px; }
+.monitor form .primary { width: 100%; height: 40px; font-size: 14px; }
+.monitor p:not([role=alert]), .monitor label { color: var(--muted); font-size: 13px; }
+.monitor [role=alert] { padding: 12px; font-size: 13px; overflow-wrap: anywhere; border-radius: 6px; background: var(--issue); }
+.monitor .monitor-tabs { margin: 24px 0 20px; gap: 4px; border-bottom: 1px solid var(--line); }
+.monitor-tabs button, .monitor-tabs button:enabled:hover {
+  padding: 10px 14px; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+  font-size: 14px; background: transparent; color: var(--muted);
+}
+.monitor-tabs button:enabled:hover { color: var(--ink); }
+.monitor-tabs button[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+.metrics-page { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.metrics-page > :not(.plot), .metrics-page > .plot:only-of-type { grid-column: 1 / -1; }
+.monitor .figures { display: grid; grid-template-columns: repeat(auto-fit,minmax(160px,1fr)); gap: 12px; }
+.monitor .figures > div, .metrics-page section, .monitor .wide {
+  min-width: 0; border: 1px solid var(--line); background: var(--surface); border-radius: 10px;
+}
+.monitor .figures > div, .metrics-page section { padding: 18px; }
+.monitor dt { font-size: 13px; color: var(--muted); }
+.monitor dd { margin-top: 8px; font-weight: 600; font-size: 24px; font-variant-numeric: tabular-nums; }
+.metrics-page section h2 { font-size: 15px; margin-bottom: 12px; }
+.monitor .plot-body { width: 100%; height: 268px; }
+.monitor .plot p { padding: 44px 0; text-align: center; }
+.monitor .wide { overflow-x: auto; }
+.monitor table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.monitor td, .monitor th { padding: 12px 16px; border-bottom: 1px solid var(--line); white-space: nowrap; text-align: right; }
+.monitor th { font-weight: 500; color: var(--muted); }
+.monitor tr:last-child td { border: none; }
+.monitor td:first-child, .monitor th:first-child { text-align: left; }
+.monitor tbody tr:hover { background: var(--hover); }
+@media (max-width: 850px) { .metrics-page { grid-template-columns: minmax(0,1fr); } }

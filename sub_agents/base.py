@@ -48,6 +48,9 @@ class SubAgent(ABC):
         """子类仅在有明确证据时给最终轮次归类。"""
         return None
 
+    def on_tool_call(self, name: str) -> None:
+        """可选的工具活动通知，由需要展示执行过程的客户端实现。"""
+
     async def run(
         self,
         task: str,
@@ -100,7 +103,7 @@ class SubAgent(ABC):
         for tool in extra_tools or []:
             registry.register(tool)
 
-        executor = ToolExecutor(registry)
+        executor = ToolExecutor(registry, on_call=self.on_tool_call)
 
         result = await run_agent_loop(
             prompt=full_task,

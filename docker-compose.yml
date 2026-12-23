@@ -11,7 +11,11 @@ services:
     ports:
       - "${APP_PORT:-8002}:8002"    # 主机端口:容器端口
     env_file:
-      - .env.docker                 # 唯一的容器环境配置（不再分 dev/prod）
+      - .env.docker
+    environment:
+      # 仅在需要接收本机桌面或 CLI 的摘要时，由宿主机分别注入。
+      PC_INGEST_DESKTOP: "${PC_INGEST_DESKTOP:-}"
+      PC_INGEST_CLI: "${PC_INGEST_CLI:-}"
     depends_on:
       redis:
         condition: service_healthy  # 等 Redis 健康检查通过后才启动 agent

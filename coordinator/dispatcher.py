@@ -5,10 +5,12 @@
 import asyncio
 from collections import defaultdict, deque
 from typing import Callable
+from contextvars import ContextVar
 from .context_compactor import compact_context
 from .planner import TaskSpec
 from .replan import _merge_patch, _replan_subgraph, affected_subgraph
 from core.config import settings
+from pc_monitor import meter
 from core.metrics import SessionMetrics, classify_failure, is_missing_context
 from observability.logging import logger
 from observability.metrics import context_compaction_total, context_compaction_saved_chars_total
@@ -52,7 +54,13 @@ def _get_sub_agents() -> dict:
 _agents = None
 
 
+desktop_scope = ContextVar("desktop_scope", default=None)
+
+
 def _get_agent(name: str):
+    scope = desktop_scope.get()
+    if scope is not None:
+        return scope.agent(name)
     global _agents
     if _agents is None:
         _agents = _get_sub_agents()
@@ -109,6 +117,9 @@ async def dispatch(
 
     # 建立索引
     spec_by_id = {t.id: t for t in tasks}
+    scope = desktop_scope.get()
+    if scope is not None:
+        scope.plan(spec_by_id)
     results: dict[str, str] = {}
     errors: dict[str, str] = {}
     network_failures: set[str] = set()
@@ -124,6 +135,8 @@ async def dispatch(
     def record_skip(tid: str, reason: str) -> None:
         # 只传调度器生成的原因，不拿上游异常文本猜分类。网络故障导致的级联跳过不是规划缺陷。
         errors[tid] = reason
+        if scope is not None:
+            scope.failed(tid, "skipped")
         category = None if tid in network_failures else classify_failure(error=reason)
         if category:
             dispatch_metrics.dispatch_failures.append(category)
@@ -175,6 +188,8 @@ async def dispatch(
                     raise outcome
                 if isinstance(outcome, Exception):
                     errors[spec.id] = str(outcome)
+                    if scope is not None:
+                        scope.failed(spec.id, "failed")
                     if isinstance(outcome, (TimeoutError, ConnectionError)):
                         network_failures.add(spec.id)
                     log.error("dispatch_task_error", task_id=spec.id, agent=spec.agent, error=str(outcome))
@@ -192,12 +207,17 @@ async def dispatch(
                     errors[tid] = results.pop(tid)  # 缺上下文的回复不能作为可复用产出
             affected = affected_subgraph(bad, dependents)
             if replans_used < max_replans:
+                report = meter.current.get()
+                if report is not None:
+                    report.attempts += 1
                 replans_used += 1  # 空计划、非法补丁和请求异常同样消耗一次机会
                 try:
                     patch, _, usage, metrics = await _replan_subgraph(
                         [t for t in spec_by_id.values() if t.id in affected],
                         {tid: errors[tid] for tid in bad}, results, user_request, session_id,
                     )
+                    if report is not None:
+                        report.replan_tokens += usage.input_tokens + usage.output_tokens
                     usages.append(usage)
                     if metrics is not None:
                         metrics_parts.append(metrics)
@@ -211,6 +231,10 @@ async def dispatch(
                                 error_type=type(exc).__name__, reason=str(exc)[:200])
                 else:
                     spec_by_id = updated
+                    if report is not None:
+                        report.merged += 1
+                    if scope is not None:
+                        scope.plan(spec_by_id)
                     used_ids.update(updated)
                     for tid in bad:
                         errors.pop(tid)
@@ -239,8 +263,11 @@ async def dispatch(
 
     if dispatch_metrics.dispatch_failures:
         dispatch_metrics.mark_end()
+        meter.part(dispatch_metrics, "dispatcher")
         metrics_parts.append(dispatch_metrics)
 
+    if errors or final_failures or any(not v.strip() or is_missing_context(v) for v in results.values()):
+        meter.partial()
     return results | final_failures, _sum_usage(usages), metrics_parts
 
 
@@ -258,6 +285,8 @@ async def _prepare_context(
         if truncated:
             context_compaction_total.labels(result="truncated").inc()
             context_compaction_saved_chars_total.inc(report.saved_chars)
+            if (record := meter.current.get()) is not None:
+                record.saved_chars += report.saved_chars
             log.info(
                 "context_compacted", task_id=spec.id, truncated=truncated,
                 original_chars=report.original_chars, kept_chars=report.kept_chars,
@@ -291,9 +320,14 @@ async def _run_one(
     # 前者看规划的依赖边，后者看实际拿到的结果键（两者应一致，不一致说明前置任务失败被跳过）
     log.info("dispatch_task_start", agent=spec.agent, task_id=spec.id,
              depends_on=spec.depends_on, context_keys=list(context.keys()))
-    text, usage, metrics = await agent.run(
+    scope = desktop_scope.get()
+    if scope is not None:
+        scope.start(spec, agent)
+    text, usage, metrics = await meter.measure_agent(spec.agent, agent.run(
         task=spec.input, context=context or None, extra_tools=extra_tools, session_id=session_id,
-    )
+    ))
+    if scope is not None:
+        scope.end(spec, agent, text)
     log.info("dispatch_task_done", agent=spec.agent, task_id=spec.id, result_chars=len(text))
     if on_task_done:
         # 在这里调用（_run_one 完成的时刻），而不是等 dispatch() 里整个波次的

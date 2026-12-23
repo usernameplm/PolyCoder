@@ -13,9 +13,11 @@ main.py — FastAPI Web 服务入口
 import json
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
+from pc_monitor import meter
+from pc_monitor.collector import router as ingest_router
 
-from fastapi import FastAPI, HTTPException, Response, UploadFile, File
+from fastapi import FastAPI, Header, HTTPException, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel, Field
@@ -173,6 +175,9 @@ app.add_middleware(
 
 # ── API 接口定义 ───────────────────────────────────────────────────
 
+app.include_router(ingest_router)
+
+
 @app.get("/health")
 async def health_check():
     """
@@ -192,7 +197,7 @@ async def metrics():
 
 
 @app.post("/ask", response_model=AskResponse)
-async def ask_endpoint(req: AskRequest) -> AskResponse:
+async def ask_endpoint(req: AskRequest, x_polycoder_client: str = Header(default="")) -> AskResponse:
     """
     完整响应接口：走 Coordinator 架构（规划 → 分发 → 聚合，第 6 章），
     支持按 session_id 记忆多轮对话（第 10 章，已接入 CoordinatorAgent）。
@@ -205,7 +210,10 @@ async def ask_endpoint(req: AskRequest) -> AskResponse:
     log.info("ask_request_received", question=req.question)
 
     try:
-        result = await _coordinator.run(req.question, session_id=req.session_id)
+        async with meter.observe("web" if x_polycoder_client == "web" else "api"):
+            result = await _coordinator.run(req.question, session_id=req.session_id)
+            if not result.text.strip():
+                meter.partial()
         elapsed_ms = round((time.time() - start) * 1000)
         log.info("ask_request_done", elapsed_ms=elapsed_ms)
         record_request(
@@ -236,7 +244,8 @@ async def ask_endpoint(req: AskRequest) -> AskResponse:
 
 
 @app.get("/ask/stream")
-async def ask_stream_endpoint(question: str, session_id: str | None = None):
+async def ask_stream_endpoint(question: str, session_id: str | None = None,
+                              x_polycoder_client: str = Header(default="")):
     """
     SSE 流式响应接口：走 Coordinator 架构（跟 /ask 一致，规划→分发→聚合），
     按子任务完成顺序推送——不需要子 Agent 时整块推送回复，需要多个子 Agent 时
@@ -256,13 +265,19 @@ async def ask_stream_endpoint(question: str, session_id: str | None = None):
         每次 yield 一条 SSE 格式的消息（'data: {...}\\n\\n'）。
         """
         try:
-            async for chunk in _coordinator.ask_stream(question, session_id=session_id):
-                # 把文本片段包装成 SSE 格式
-                data = json.dumps(
-                    {"type": "text_delta", "text": chunk},
-                    ensure_ascii=False
-                )
-                yield f"data: {data}\n\n"
+            async with meter.observe("web" if x_polycoder_client == "web" else "api"):
+                sent = False
+                async with aclosing(_coordinator.ask_stream(question, session_id=session_id)) as chunks:
+                    async for chunk in chunks:
+                        sent = sent or bool(chunk.strip())
+                        # 把文本片段包装成 SSE 格式
+                        data = json.dumps(
+                            {"type": "text_delta", "text": chunk},
+                            ensure_ascii=False
+                        )
+                        yield f"data: {data}\n\n"
+                if not sent:
+                    meter.partial()
 
             # 流结束标记
             yield "data: [DONE]\n\n"

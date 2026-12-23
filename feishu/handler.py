@@ -8,6 +8,7 @@
 （event_id 去重在上游 ws_manager 的同步回调里做，那里是单线程，不会有并发穿透。）
 """
 import asyncio
+from pc_monitor import meter
 import json
 import time
 from .client import FeishuClient
@@ -192,7 +193,10 @@ class MessageHandler:
 
         # 调用 Agent
         try:
-            result = await self._coordinator.run(text, session_id=session_key)
+            async with meter.observe("feishu"):
+                result = await self._coordinator.run(text, session_id=session_key)
+                if not result.text.strip():
+                    meter.partial()
             # Agent 回复常含 Markdown（代码块、加粗、列表），用卡片发送才能正确渲染
             await self.client.send_markdown(receive_id, result.text, id_type=receive_id_type)
         except Exception as e:

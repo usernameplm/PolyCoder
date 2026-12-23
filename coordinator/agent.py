@@ -151,13 +151,18 @@ class CoordinatorAgent:
 
             loop_task = asyncio.create_task(run_loop())
 
-            while True:
-                chunk = await queue.get()
-                if chunk is None:
-                    break
-                yield chunk
+            try:
+                while True:
+                    chunk = await queue.get()
+                    if chunk is None:
+                        break
+                    yield chunk
 
-            await loop_task
+                await loop_task
+            finally:
+                if not loop_task.done():
+                    loop_task.cancel()
+                    await asyncio.gather(loop_task, return_exceptions=True)
 
 
 def _aggregate(tasks, results: dict[str, str]) -> str:

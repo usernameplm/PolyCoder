@@ -18,3 +18,8 @@ scrape_configs:
       - source_labels: ["__meta_docker_container_name"]
         regex: "/(.*)"
         target_label: container
+      # 与桌面端的固定 LogQL 选择器一致，不依赖 Compose 生成的容器名称。
+      - source_labels: ["__meta_docker_container_label_com_docker_compose_service"]
+        regex: "agent"
+        target_label: service
+        replacement: "polycoder"

@@ -9,12 +9,17 @@ cli.py — 命令行交互入口
 """
 
 import asyncio
+from pc_monitor import meter
 from coordinator.agent import CoordinatorAgent
 
 _coordinator = CoordinatorAgent()
 
 
 async def main():
+    import os
+    if endpoint := os.getenv("PC_OTLP_ENDPOINT"):
+        from observability.tracing import setup_tracing
+        setup_tracing("polycoder-cli", endpoint)
     print("=" * 50)
     print("  Agent 已就绪（Coordinator 架构：规划→分发→聚合）")
     print("  输入问题后按回车，输入 /usage 查看 Token 用量")
@@ -47,7 +52,10 @@ async def main():
         # 调用 Agent
         try:
             print("Agent：", end="", flush=True)
-            result = await _coordinator.run(question)
+            async with meter.observe("cli"):
+                result = await _coordinator.run(question)
+                if not result.text.strip():
+                    meter.partial()
             print(result.text)
 
             # 累计 Token 用量

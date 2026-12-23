@@ -165,7 +165,7 @@
                 if (stream) {
                     const url = BASE + '/ask/stream?question=' + encodeURIComponent(question) +
                         '&session_id=' + encodeURIComponent(SESSION_ID);
-                    const resp = await fetch(url);
+                    const resp = await fetch(url, { headers: { 'X-PolyCoder-Client': 'web' } });
                     const reader = resp.body.getReader();
                     const decoder = new TextDecoder();
                     let text = '';
@@ -207,7 +207,7 @@
                 } else {
                     const resp = await fetch(BASE + '/ask', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: { 'Content-Type': 'application/json', 'X-PolyCoder-Client': 'web' },
                         body: JSON.stringify({ question, session_id: SESSION_ID }),
                     });
                     if (!resp.ok) {

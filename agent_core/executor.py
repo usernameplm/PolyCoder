@@ -45,11 +45,13 @@ def is_retry_of(previous: ToolUseBlock, current: ToolUseBlock, tools: list[ToolD
 
 class ToolExecutor:
 
-    def __init__(self, registry):
+    def __init__(self, registry, *, on_call=None):
         """
         registry：工具注册表，根据工具名找到工具实现。
+        on_call：可选的执行通知，只传入已注册工具名，不传参数或返回内容。
         """
         self.registry = registry
+        self.on_call = on_call
 
     async def execute_all(self, tool_calls: list[ToolUseBlock]) -> list[ToolResultBlock]:
         """
@@ -89,6 +91,8 @@ class ToolExecutor:
                 )
 
             try:
+                if self.on_call is not None:
+                    self.on_call(tool_call.name)
                 result = await tool.execute(tool_call.input)
                 return ToolResultBlock(
                     tool_use_id=tool_call.id,
