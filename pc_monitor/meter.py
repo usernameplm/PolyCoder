@@ -9,7 +9,9 @@ from uuid import UUID, uuid4
 import httpx
 import structlog
 from opentelemetry import trace
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+
+from . import probes
 
 Channel = Literal["desktop", "web", "feishu", "cli", "api"]
 Agent = Literal[
@@ -51,6 +53,7 @@ class Part(BaseModel):
     inp: Count = 0
     out: Count = 0
     cache: Count = 0
+    cache_write: Count = 0
     usd: Amount = 0
     failures: dict[Category, Count] = Field(default_factory=dict)
 
@@ -58,6 +61,11 @@ class Part(BaseModel):
 class Report(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: UUID = Field(default_factory=uuid4)
+    points: list[probes.Point] = Field(default_factory=list, max_length=probes.LIMIT)
+    lost: Count = 0
+    peak_workers: Count = 0
+    _busy: int = PrivateAttr(default=0)
+    _started: float = PrivateAttr(default=0)
     trace_id: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
     outcome: Outcome = "ok"
     seconds: Amount = 0
@@ -88,15 +96,23 @@ def part(m, agent="planner", seconds=0.0, failed=False):
                 inp=m.total_input_tokens,
                 out=m.total_output_tokens,
                 cache=m.total_cache_read_tokens,
+                cache_write=m.total_cache_write_tokens,
                 usd=max(0, m.estimated_cost_usd),
                 failures=m.failure_counts,
             )
         if len(r.parts) < 512:
             r.parts.append(row)
         else:
+            r.lost += 1
             log.warning("pc_report_limit")
     except AttributeError, TypeError, ValueError:
         log.warning("pc_part_invalid")
+
+
+def first_result():
+    r = current.get()
+    if r is not None:
+        probes.event("first", seconds=time.monotonic() - r._started)
 
 
 def partial():
@@ -109,11 +125,18 @@ async def measure_agent(name, call):
     from core.metrics import is_missing_context
 
     start = time.monotonic()
+    r = current.get()
+    if r is not None:
+        r._busy += 1
+        r.peak_workers = max(r.peak_workers, r._busy)
     try:
         text, usage, metrics = await call
     except BaseException:
         part(None, name, time.monotonic() - start, failed=True)
         raise
+    finally:
+        if r is not None:
+            r._busy -= 1
     part(metrics, name, time.monotonic() - start, failed=not text.strip() or is_missing_context(text))
     return text, usage, metrics
 
@@ -163,10 +186,11 @@ async def observe(channel: Channel, key: UUID | None = None):
         if ctx.is_valid:
             r.trace_id = format(ctx.trace_id, "032x")
         span.set_attribute("pc.channel", channel)
+        span.set_attribute("pc.request_id", str(r.key))
         await _deliver(channel, r, False)
         heartbeat = asyncio.create_task(_heartbeat(channel, r))
         token = current.set(r)
-        start = time.monotonic()
+        start = r._started = time.monotonic()
         try:
             yield r
         except asyncio.CancelledError, GeneratorExit:

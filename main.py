@@ -15,7 +15,9 @@ import time
 import uuid
 from contextlib import aclosing, asynccontextmanager
 from pc_monitor import meter
-from pc_monitor.collector import router as ingest_router
+from pc_monitor.collector import router as ingest_router, alive
+from pc_monitor import series
+from observability.metrics import active_requests, tool_calls_total
 
 from fastapi import FastAPI, Header, HTTPException, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
@@ -176,6 +178,7 @@ app.add_middleware(
 # ── API 接口定义 ───────────────────────────────────────────────────
 
 app.include_router(ingest_router)
+series.link_legacy(active_requests, tool_calls_total, alive)
 
 
 @app.get("/health")
@@ -269,7 +272,9 @@ async def ask_stream_endpoint(question: str, session_id: str | None = None,
                 sent = False
                 async with aclosing(_coordinator.ask_stream(question, session_id=session_id)) as chunks:
                     async for chunk in chunks:
-                        sent = sent or bool(chunk.strip())
+                        if not sent and chunk.strip():
+                            meter.first_result()
+                            sent = True
                         # 把文本片段包装成 SSE 格式
                         data = json.dumps(
                             {"type": "text_delta", "text": chunk},

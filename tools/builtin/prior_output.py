@@ -1,5 +1,6 @@
 """分页读取当前任务被压缩的前置产出；实例只注册在本次 SubAgent.run 中。"""
 from tools.base import BaseTool
+from pc_monitor import probes
 
 _MAX_LIMIT = 8000
 
@@ -38,14 +39,14 @@ class GetPriorOutputTool(BaseTool):
     async def execute(self, inputs: dict) -> str:
         task_id = inputs.get("task_id")
         if not isinstance(task_id, str) or task_id not in self._outputs:
-            return f"错误：没有任务 '{task_id}' 的产出。可读取的任务：{list(self._outputs)}"
+            return probes.tool_error(f"错误：没有任务 '{task_id}' 的产出。可读取的任务：{list(self._outputs)}", "invalid")
 
         text = self._outputs[task_id]
         try:
             offset = min(len(text), max(0, int(inputs.get("offset", 0))))
             limit = min(_MAX_LIMIT, max(1, int(inputs.get("limit", 4000))))
         except (TypeError, ValueError, OverflowError):
-            return "错误：offset 和 limit 必须是整数。"
+            return probes.tool_error("错误：offset 和 limit 必须是整数。", "invalid")
 
         end = min(offset + limit, len(text))
         if end < len(text):

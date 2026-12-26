@@ -11,6 +11,7 @@ ToolExecutor 用 asyncio.gather() 并行执行，比串行快很多。
 import asyncio
 from providers.types import ToolDefinition, ToolUseBlock, ToolResultBlock
 from observability.tracing import tracer
+from pc_monitor import probes
 
 
 def invalid_arguments(call: ToolUseBlock, tools: list[ToolDefinition] | None) -> set[str]:
@@ -100,6 +101,8 @@ class ToolExecutor:
                     is_error=False,
                 )
             except Exception as e:
+                if isinstance(e, TimeoutError):
+                    probes.mark("timeout", "tool")
                 tool_span.set_attribute("tool.error", type(e).__name__)
                 return ToolResultBlock(
                     tool_use_id=tool_call.id,

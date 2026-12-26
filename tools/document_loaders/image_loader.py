@@ -11,6 +11,7 @@ except ImportError:
     HAS_PIL = False
 
 from .base import DocumentChunk
+from pc_monitor import probes
 from .vision import caption_image
 
 
@@ -18,6 +19,7 @@ class ImageLoader:
 
     SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
+    @probes.watch("document", "image")
     async def load(self, path: Path) -> list[DocumentChunk]:
         """
         异步加载单个图片文件。

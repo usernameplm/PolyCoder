@@ -13,6 +13,7 @@ datasources:
   # ── 链路：Tempo ───────────────────────────────────────────────
   - name: Tempo
     type: tempo
+    uid: tempo
     access: proxy
     url: http://tempo:3200           # 连 Tempo 的 HTTP 查询端口
     jsonData:
@@ -28,3 +29,10 @@ datasources:
     type: loki
     access: proxy
     url: http://loki:3100            # 连 Loki 的 HTTP 查询端口
+    jsonData:
+      derivedFields:
+        - name: PCTrace
+          matcherRegex: '"pc_trace_id"\s*:\s*"([0-9a-f]{32})"'
+          datasourceUid: tempo
+          url: '$${__value.raw}'
+          urlDisplayLabel: '在 Tempo 查看原始请求'

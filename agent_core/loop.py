@@ -28,6 +28,7 @@ from .executor import ToolExecutor, invalid_arguments, is_retry_of
 from .context import should_compress, compress_messages
 from observability.logging import logger
 from observability.tracing import tracer
+from pc_monitor import meter, probes
 
 
 # ── 终止原因常量 ───────────────────────────────────────────────────────────────
@@ -47,6 +48,7 @@ class LoopResult:
     metrics: SessionMetrics | None = None   # 本次 loop 的指标汇总（15 章埋点）
 
 
+@probes.watch("loop")
 async def run_agent_loop(
     prompt: str,
     provider: BaseProvider,
@@ -142,7 +144,8 @@ async def run_agent_loop(
             turn_usage = Usage()
             turn_stop_reason: str | None = None   # 本轮 Provider 返回的停止原因（截断诊断用）
 
-            with tracer.start_as_current_span(f"turn_{state.turn_count}") as turn_span:
+            with (tracer.start_as_current_span(f"turn_{state.turn_count}") as turn_span,
+                  probes.step("llm") as llm):
                 _t_llm = time.time()   # LLM 调用计时（流式/非流式统一覆盖）
                 if on_text_delta:
                     # 流式模式：边生成边通过回调传出文本
@@ -202,6 +205,13 @@ async def run_agent_loop(
                     turn_usage = response.usage
                     turn_stop_reason = response.stop_reason
 
+                if turn_stop_reason == "max_tokens":
+                    llm.outcome = "truncated"
+                    if not tool_calls:
+                        meter.partial()
+                elif not tool_calls and not "".join(text_chunks).strip():
+                    llm.outcome = "empty"
+                    meter.partial()
                 turn_span.set_attribute("input_tokens", turn_usage.input_tokens)
                 turn_span.set_attribute("output_tokens", turn_usage.output_tokens)
                 turn_span.set_attribute("tool_calls", [tc.name for tc in tool_calls])
@@ -287,6 +297,7 @@ async def run_agent_loop(
             # 逐个执行工具并记录耗时（并发执行，各自计时，15 章埋点）。
             # 与原 executor.execute_all(tool_calls) 等价——内部本来就是 gather，
             # 这里拆成单工具调用以便给每个 ToolRecord 计时。
+            @probes.watch("tool")
             async def _timed_execute(tc: ToolUseBlock):
                 t0 = time.time()
                 result_block = (await executor.execute_all([tc]))[0]
@@ -295,6 +306,9 @@ async def run_agent_loop(
                 failed = result_block.is_error or (
                     result_block.content.startswith("错误：") and bool(invalid_arguments(tc, tools))
                 )
+                observation = probes.point.get()
+                if failed and observation is not None and observation.outcome == "ok":
+                    probes.mark("invalid" if invalid_arguments(tc, tools) else "error", "tool")
                 _metrics.tool_records.append(ToolRecord(
                     tool_name=tc.name,
                     duration_ms=(time.time() - t0) * 1000,
@@ -313,6 +327,7 @@ async def run_agent_loop(
                         and is_retry_of(previous_failure[0], call, tools)):
                     failed_record = previous_failure[1]
                     failed_record.failure_category = classify_failure(retried_then_succeeded=True)
+                    probes.event("recovered", name=call.name)
                     log.warning("tool_retry_succeeded", agent=agent_name, tool_name=call.name,
                                 failure_category=failed_record.failure_category)
                 previous_failure = None if record.success else (call, record)

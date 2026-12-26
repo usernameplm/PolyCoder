@@ -82,7 +82,8 @@ def safe_spans(data):
                 start, end = int(span["startTimeUnixNano"]), int(span["endTimeUnixNano"])
                 name = span.get("name", "")
                 if not re.fullmatch(
-                    r"pc\.request|ask_request|ask_stream_request|agent_loop|turn_\d+|"
+                    r"pc\.(?:request|plan|replan|dispatch|wave|task|rag|embed|vector|bm25|"
+                    r"rerank|load|index|document)|ask_request|ask_stream_request|agent_loop|turn_\d+|"
                     r"code_writer|code_reviewer|debugger|test_writer|knowledge_agent",
                     name,
                 ):

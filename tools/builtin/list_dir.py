@@ -1,5 +1,6 @@
 from pathlib import Path
 from tools.base import BaseTool
+from pc_monitor import probes
 from core.workspace import get_workspace, resolve_safe_path, PathTraversalError
 
 
@@ -22,9 +23,9 @@ class ListDirTool(BaseTool):
         try:
             base = resolve_safe_path(inputs.get("path", "."))
         except PathTraversalError as e:
-            return f"错误：{e}"
+            return probes.tool_error(f"错误：{e}", "error")
         if not base.exists():
-            return f"错误：目录不存在：{inputs.get('path', '.')}"
+            return probes.tool_error(f"错误：目录不存在：{inputs.get('path', '.')}", "error")
         depth = min(int(inputs.get("depth", 2)), 4)
         lines = [str(base.relative_to(get_workspace())) or "."]
         for p in sorted(base.rglob("*")):

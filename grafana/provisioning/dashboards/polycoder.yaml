@@ -1,0 +1,12 @@
+apiVersion: 1
+providers:
+  - name: polycoder
+    orgId: 1
+    folder: PolyCoder
+    folderUid: polycoder
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/pc-dashboards

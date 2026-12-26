@@ -3,6 +3,7 @@
 
 from pathlib import Path
 from .base import DocumentChunk
+from pc_monitor import probes
 from .splitter import split_markdown, split_plain
 
 
@@ -10,6 +11,7 @@ class TextLoader:
 
     SUPPORTED_EXTENSIONS = {".txt", ".md"}
 
+    @probes.watch("document", "text")
     def load(self, path: Path) -> list[DocumentChunk]:
         """
         加载单个文本文件，切成**多个** DocumentChunk。

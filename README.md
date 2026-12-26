@@ -76,6 +76,27 @@ uv run --no-project --python 3.14 --with-requirements desktop_api/requirements.t
 - `GET /desktop/v1/monitor/{overview,logs,traces/{id}}` 需要配对 Bearer 及 `X-PC-Monitor`；
   只允许预定义查询，不向页面转交数据源凭证。仅适合本机单用户，底层服务应放在可信网络。
 
+### 全链路监控与告警（17.2）
+
+`pc_monitor/probes.py` 在规划、DAG、Loop、工具和 RAG 的真实执行边界采集有界步骤样本，
+由 8002 的 `pc_monitor/series.py` 在摘要判重后统一发布，不新增请求计数点。
+Grafana 的 **PolyCoder** 文件夹提供系统、渠道、模型、DAG、工具、RAG、恢复和基础设施
+8 张看板；Prometheus 的 7 条规则经 Alertmanager 发送到独立通知服务，默认仅打印控制台摘要。
+
+```bash
+# 重新生成版本化看板并校验 Compose 叠加配置
+uv run python scripts/build_grafana.py
+docker compose -f docker-compose.yml -f compose.observability.yaml config --quiet
+
+# 本地专用环境启动完整监控栈；默认不发送外部通知
+export PC_NOTIFY_MODE=console
+docker compose -f docker-compose.yml -f compose.observability.yaml up -d --build
+```
+
+Alertmanager 仅监听 `127.0.0.1:9093`。主机、Redis、MySQL 等可选 Exporter 需自行部署后
+在 `monitoring/targets/infra.yml` 登记，未安装时对应面板保持无数据。飞书群通知默认关闭；
+启用时将获准的机器人地址放在仓库外的 `PC_NOTIFY_SECRETS_DIR/feishu_url`，不要把密钥写入配置或 Git。
+
 ### 构建与测试
 
 原生壳需要 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/) 和 Rust stable。
@@ -90,7 +111,8 @@ uv run --no-project --python 3.14 --with-requirements desktop_api/requirements.t
 uv run --no-project --python 3.14 --with-requirements desktop_api/requirements.txt \
   --with pytest --with pytest-asyncio --with python-multipart \
   python -m pytest -q tests/test_desktop*.py tests/test_metrics.py \
-  tests/test_failure_classification.py tests/test_context_compactor.py tests/test_replan.py
+  tests/test_failure_classification.py tests/test_context_compactor.py tests/test_replan.py \
+  tests/test_observability.py
 ```
 
 ---

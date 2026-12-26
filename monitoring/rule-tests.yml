@@ -1,0 +1,49 @@
+rule_files: [rules/polycoder.yml]
+evaluation_interval: 1m
+tests:
+  - name: target-lost-then-restored
+    interval: 1m
+    input_series:
+      - series: 'up{job="polycoder",instance="agent:8002"}'
+        values: '0 0 0 0 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PCScrapeDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PCScrapeDown
+        exp_alerts:
+          - exp_labels: {job: polycoder, instance: "agent:8002", severity: critical, service: polycoder}
+            exp_annotations:
+              summary: "PolyCoder 采集目标不可用"
+              action: "查 Prometheus Targets、agent 进程、8002 端口和容器网络"
+      - eval_time: 5m
+        alertname: PCScrapeDown
+        exp_alerts: []
+  - name: low-traffic-does-not-page
+    interval: 1m
+    input_series:
+      - series: 'pc_requests_total{job="polycoder",channel="api",outcome="error"}'
+        values: '0+1x12'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PCHighErrors
+        exp_alerts: []
+  - name: sustained-errors-then-recovery
+    interval: 1m
+    input_series:
+      - series: 'pc_requests_total{job="polycoder",channel="api",outcome="error"}'
+        values: '0+2x10 20+0x8'
+      - series: 'pc_requests_total{job="polycoder",channel="api",outcome="ok"}'
+        values: '0+8x19'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PCHighErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, service: polycoder}
+            exp_annotations:
+              summary: "非取消请求异常率持续高于 10%"
+              action: "先按入口拆分，再查 Loki 完成事件和原始 Tempo 链路"
+      - eval_time: 18m
+        alertname: PCHighErrors
+        exp_alerts: []

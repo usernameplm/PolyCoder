@@ -19,6 +19,7 @@ import asyncio
 import sys
 import textwrap
 from tools.base import BaseTool
+from pc_monitor import probes
 from core.workspace import get_workspace
 
 # 危险模块黑名单（在代码字符串层面做简单检查）
@@ -67,12 +68,12 @@ class RunPythonTool(BaseTool):
         timeout = min(int(inputs.get("timeout", 10)), 30)
 
         if not code:
-            return "错误：code 不能为空"
+            return probes.tool_error("错误：code 不能为空", "invalid")
 
         # 简单安全检查
         for blocked in _BLOCKED_IMPORTS:
             if blocked in code:
-                return f"错误：代码包含被禁止的操作（{blocked}），出于安全考虑无法执行"
+                return probes.tool_error(f"错误：代码包含被禁止的操作（{blocked}），出于安全考虑无法执行", "error")
 
         # 用 asyncio.create_subprocess_exec 在子进程运行，隔离环境
         # cwd 设为统一工作目录：代码里的相对路径都相对工作目录，和其他工具一致
@@ -89,7 +90,7 @@ class RunPythonTool(BaseTool):
             )
         except asyncio.TimeoutError:
             proc.kill()
-            return f"错误：代码执行超时（>{timeout}s），进程已终止"
+            return probes.tool_error(f"错误：代码执行超时（>{timeout}s），进程已终止", "timeout")
 
         output_parts = []
         if stdout:
@@ -97,6 +98,7 @@ class RunPythonTool(BaseTool):
         if stderr:
             output_parts.append(f"[stderr]\n{stderr.decode('utf-8', errors='replace')}")
         if proc.returncode != 0:
+            probes.mark("error", "tool")
             output_parts.append(f"[退出码] {proc.returncode}")
 
         return "\n".join(output_parts) if output_parts else "[无输出，代码执行成功]"

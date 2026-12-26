@@ -1,0 +1,38 @@
+services:
+  agent:
+    environment:
+      PC_INGEST_DESKTOP: "${PC_INGEST_DESKTOP:-}"
+      PC_INGEST_CLI: "${PC_INGEST_CLI:-}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://tempo:4317"
+  grafana:
+    volumes:
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/pc-dashboards:ro
+  prometheus:
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/rules:/etc/prometheus/rules:ro
+      - ./monitoring/targets:/etc/prometheus/targets:ro
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - pc_alert_data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    restart: unless-stopped
+  pc-notify:
+    image: python:3.14-alpine
+    command: ["python", "-B", "-u", "/app/notify.py"]
+    environment:
+      PC_NOTIFY_MODE: "${PC_NOTIFY_MODE:-console}"
+    volumes:
+      - ./monitoring/notify.py:/app/notify.py:ro
+      - ${PC_NOTIFY_SECRETS_DIR:-../.pc-notify-local}:/run/notify:ro
+    read_only: true
+    restart: unless-stopped
+volumes:
+  pc_alert_data:

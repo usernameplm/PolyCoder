@@ -40,6 +40,7 @@ from rank_bm25 import BM25Okapi
 import torch
 
 from tools.base import BaseTool
+from pc_monitor import probes
 from tools.document_loaders.base import DocumentChunk
 from tools.document_loaders.text_loader import TextLoader
 from tools.document_loaders.pdf_loader import PDFLoader
@@ -161,9 +162,11 @@ class KnowledgeBaseTool(BaseTool):
             if self._loaded:
                 return
             await self._load_all()
-            await asyncio.to_thread(self._build_index)
+            with probes.step("index"):
+                await asyncio.to_thread(self._build_index)
             self._loaded = True
 
+    @probes.watch("load")
     async def _load_all(self):
         """扫描目录，对每个文件调用对应的加载器（得到 DocumentChunk 列表）。"""
         if not self.kb_dir.exists():
@@ -261,7 +264,8 @@ class KnowledgeBaseTool(BaseTool):
             self._docs.clear()
             self._loaded = False
             await self._load_all()
-            await asyncio.to_thread(self._build_index)
+            with probes.step("index"):
+                await asyncio.to_thread(self._build_index)
             self._loaded = True
 
     @property
@@ -307,16 +311,19 @@ class KnowledgeBaseTool(BaseTool):
 
     def _dense_rank(self, query: str) -> list[int]:
         """稠密召回：query 编码后在 Qdrant 找近邻，返回 chunk 下标按相似度降序。"""
-        query_vec = _embed([query])[0]
+        with probes.step("embed"):
+            query_vec = _embed([query])[0]
         # qdrant-client 1.12+ 已移除废弃的 .search()，统一走 query_points()。
         # 返回 QueryResponse.points（每项含 id / score / payload），按 score 降序。
-        response = self._qdrant.query_points(
-            collection_name=self.collection,
-            query=query_vec,
-            limit=self._RECALL_N,
-        )
+        with probes.step("vector"):
+            response = self._qdrant.query_points(
+                collection_name=self.collection,
+                query=query_vec,
+                limit=self._RECALL_N,
+            )
         return [int(p.id) for p in response.points]
 
+    @probes.watch("bm25")
     def _sparse_rank(self, query: str) -> list[int]:
         """稀疏召回：BM25 对 query 打分，返回 chunk 下标按分数降序（取前 _RECALL_N）。"""
         if self._bm25 is None:
@@ -326,6 +333,7 @@ class KnowledgeBaseTool(BaseTool):
         # 只保留有正分的（BM25 无任何词命中时为 0，无意义）
         return [i for i in order if scores[i] > 0][:self._RECALL_N]
 
+    @probes.watch("rag")
     async def execute(self, inputs: dict) -> str:
         """
         检索知识库：BM25 + 向量双路召回 → RRF 融合 → Cross-Encoder 重排 → top_k。
@@ -347,6 +355,7 @@ class KnowledgeBaseTool(BaseTool):
         top_k = int(inputs.get("top_k", 3))
 
         if not self._docs:
+            probes.mark("empty_index", "rag")
             return json.dumps({
                 "error": f"知识库为空。请在 {self.kb_dir}/ 目录放置文档。"
             }, ensure_ascii=False)
@@ -366,6 +375,7 @@ class KnowledgeBaseTool(BaseTool):
         # RRF 只负责"选出谁进精排"（名次分无法做绝对判断），最终排序交给重排
         ranked = sorted(rrf, key=lambda i: rrf[i], reverse=True)[:_RERANK_N]
         if not ranked:
+            probes.mark("miss", "rag")
             return json.dumps({
                 "found": False,
                 "message": "未找到相关内容",
@@ -376,11 +386,13 @@ class KnowledgeBaseTool(BaseTool):
         #    activation_fn 显式传 Sigmoid：ST 5.x 的 predict 默认输出 raw logits，
         #    sigmoid 后才是 0~1 相关性分数（对排序无影响，但阈值判断必须有确定量纲）。
         pairs = [(query, self._index_text(self._docs[i])) for i in ranked]
-        scores = await asyncio.to_thread(
-            get_reranker().predict, pairs, activation_fn=torch.nn.Sigmoid(),
-        )
+        with probes.step("rerank"):
+            scores = await asyncio.to_thread(
+                get_reranker().predict, pairs, activation_fn=torch.nn.Sigmoid(),
+            )
 
         order = sorted(range(len(ranked)), key=lambda j: scores[j], reverse=True)
+        probes.top_score(float(scores[order[0]]))
 
         from core.config import settings
         results = []
@@ -403,11 +415,13 @@ class KnowledgeBaseTool(BaseTool):
                 break
 
         if not results:
+            probes.mark("miss", "rag")
             return json.dumps({
                 "found": False,
                 "message": "未找到相关内容",
             }, ensure_ascii=False)
 
+        probes.mark("hit", "rag")
         return json.dumps({
             "found": True,
             "query": query,

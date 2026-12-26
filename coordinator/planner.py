@@ -8,7 +8,7 @@ from providers.router import get_provider
 from providers.types import Message, TextBlock, Usage
 from dataclasses import dataclass, field
 from observability.logging import logger
-from pc_monitor import meter
+from pc_monitor import meter, probes
 
 
 @dataclass
@@ -60,6 +60,7 @@ _COORDINATOR_SYSTEM = """
 """
 
 
+@probes.watch("plan")
 async def make_plan(
     user_request: str,
     session_id: str | None = None,
@@ -132,13 +133,16 @@ def _parse_plan(text: str, log=None) -> tuple[list[TaskSpec], str | None]:
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start == -1 or end == -1:
+        probes.mark("fallback")
         # 找不到 JSON，把整段文字当作直接回复
         return [], text.strip()
 
     try:
         plan = json.loads(cleaned[start:end + 1])
     except json.JSONDecodeError as e:
-        log.warning("planner_json_error", error=str(e), raw_text=text[:200])
+        probes.mark("json_error")
+        meter.partial()
+        log.warning("planner_json_error", position=e.pos)
         return [], text.strip()
 
     tasks_raw = plan.get("tasks", [])
@@ -149,6 +153,8 @@ def _parse_plan(text: str, log=None) -> tuple[list[TaskSpec], str | None]:
 
     # 无效补丁也已经花费了 Token。按空计划返回，让调用方保留本次用量并安全兜底。
     if not isinstance(tasks_raw, list) or not all(isinstance(t, dict) for t in tasks_raw):
+        probes.mark("invalid")
+        meter.partial()
         log.warning("planner_invalid_tasks")
         return [], text.strip()
 

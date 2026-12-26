@@ -9,6 +9,7 @@ import structlog
 from fastapi import APIRouter, Header, HTTPException
 from prometheus_client import Counter, Gauge, Histogram
 
+from . import series
 from .meter import Agent, Category, Channel, Model, Outcome, Report
 
 router = APIRouter()
@@ -41,6 +42,7 @@ def prune(now):
     for key, deadline in list(leases.items()):
         if deadline <= now:
             del leases[key]
+            series.expired.labels(key[0]).inc()
     while closed and (len(closed) > 10000 or next(iter(closed.values())) <= now):
         closed.popitem(last=False)
 
@@ -66,7 +68,7 @@ for ch in get_args(Channel):
     for model in get_args(Model):
         calls.labels(ch, model)
         cost.labels(ch, model)
-        for kind in ("input", "output", "cache_read"):
+        for kind in ("input", "output", "cache_read", "cache_write"):
             tokens.labels(ch, model, kind)
     for agent in get_args(Agent):
         if agent not in ("planner", "dispatcher"):
@@ -103,15 +105,25 @@ def receive(channel: Channel, r: Report, finish: bool):
     for p in r.parts:
         calls.labels(channel, p.model).inc(p.calls)
         cost.labels(channel, p.model).inc(p.usd)
-        for kind, value in (("input", p.inp), ("output", p.out), ("cache_read", p.cache)):
+        for kind, value in (
+            ("input", p.inp),
+            ("output", p.out),
+            ("cache_read", p.cache),
+            ("cache_write", p.cache_write),
+        ):
             tokens.labels(channel, p.model, kind).inc(value)
         if p.agent not in ("planner", "dispatcher"):
             workers.labels(channel, p.agent, "error" if p.failed else "ok").inc()
             seconds.labels(channel, p.agent).inc(p.seconds)
         for category, count in p.failures.items():
             failures.labels(channel, p.agent, category).inc(count)
+    try:
+        series.publish(channel, r)
+    except Exception as exc:
+        log.warning("pc_series_failed", error_type=type(exc).__name__)
     log.info(
         "pc_run_finished",
+        request_id=str(r.key),
         channel=channel,
         outcome=r.outcome,
         elapsed_ms=round(r.seconds * 1000),

@@ -1,0 +1,66 @@
+groups:
+  - name: polycoder-health
+    interval: 1m
+    rules:
+      - alert: PCScrapeDown
+        expr: up{job="polycoder"} == 0 or absent(up{job="polycoder"})
+        for: 2m
+        labels: {severity: critical, service: polycoder}
+        annotations:
+          summary: "PolyCoder 采集目标不可用"
+          action: "查 Prometheus Targets、agent 进程、8002 端口和容器网络"
+      - alert: PCMissingMetrics
+        expr: |
+          (up{job="polycoder"} == 1)
+          unless on(job, instance) pc_requests_total{job="polycoder"}
+        for: 5m
+        labels: {severity: warning, service: polycoder}
+        annotations:
+          summary: "服务可抓取但没有统一请求序列"
+          action: "检查 16.18 的采集模块是否随服务部署，不要只看旧 agent_requests_total"
+      - alert: PCHighErrors
+        expr: |
+          (
+            sum(increase(pc_requests_total{job="polycoder",outcome="error"}[5m]))
+            / sum(increase(pc_requests_total{job="polycoder",outcome!="cancelled"}[5m]))
+          ) > 0.10
+          and sum(increase(pc_requests_total{job="polycoder",outcome!="cancelled"}[5m])) >= 20
+        for: 5m
+        labels: {severity: critical, service: polycoder}
+        annotations:
+          summary: "非取消请求异常率持续高于 10%"
+          action: "先按入口拆分，再查 Loki 完成事件和原始 Tempo 链路"
+      - alert: PCHighLatency
+        expr: |
+          histogram_quantile(0.95, sum by (le) (
+            rate(pc_request_seconds_bucket{job="polycoder"}[10m])
+          )) > 30
+          and sum(increase(pc_request_seconds_count{job="polycoder"}[10m])) >= 30
+        for: 10m
+        labels: {severity: warning, service: polycoder}
+        annotations:
+          summary: "请求 P95 持续高于 30 秒"
+          action: "对比规划、依赖等待、单轮模型和工具 P95"
+      - alert: PCTokenBudget
+        expr: sum(increase(pc_tokens_total{job="polycoder",kind=~"input|output"}[5m])) > 500000
+        for: 3m
+        labels: {severity: warning, service: polycoder}
+        annotations:
+          summary: "滚动五分钟 Token 消耗持续超过演练预算"
+          action: "检查模型、循环轮数、重规划及缓存；不要把缓存拆分项重复相加"
+      - alert: PCIncompleteTelemetry
+        expr: |
+          sum by (channel) (increase(pc_lease_expired_total{job="polycoder"}[10m])) > 0
+          or sum by (channel) (increase(pc_points_dropped_total{job="polycoder"}[10m])) > 0
+        for: 1m
+        labels: {severity: warning, service: polycoder}
+        annotations:
+          summary: "运行摘要或步骤样本可能不完整"
+          action: "查渠道写入授权、心跳、pc_report_dropped、pc_report_limit 和样本容量"
+      - alert: PCAlertDeliveryFailed
+        expr: sum(increase(alertmanager_notifications_failed_total{job="alertmanager"}[10m])) > 0
+        for: 1m
+        labels: {severity: critical, service: monitoring}
+        annotations:
+          summary: "监控通知投递失败"
+          action: "检查通知服务和独立值班通道；不能仅依赖本条告警自救"

@@ -1,4 +1,5 @@
 from tools.base import BaseTool
+from pc_monitor import probes
 from core.workspace import write_text_sandboxed, PathTraversalError
 
 
@@ -22,5 +23,5 @@ class WriteFileTool(BaseTool):
         try:
             target = write_text_sandboxed(inputs["path"], inputs["content"])
         except PathTraversalError as e:
-            return f"错误：{e}"
+            return probes.tool_error(f"错误：{e}", "error")
         return f"已写入 {target}（{len(inputs['content'])} 字符）"

@@ -6,6 +6,7 @@
 import re
 from pathlib import Path
 from tools.base import BaseTool
+from pc_monitor import probes
 from core.workspace import get_workspace
 
 _CODE_EXTENSIONS = {".py", ".js", ".ts", ".go", ".java", ".cpp", ".c", ".rs", ".md"}
@@ -60,7 +61,7 @@ class SearchCodeTool(BaseTool):
         max_results = int(inputs.get("max_results", 20))
 
         if not keyword:
-            return "错误：keyword 不能为空"
+            return probes.tool_error("错误：keyword 不能为空", "invalid")
 
         matches = []
         pattern = re.compile(re.escape(keyword), re.IGNORECASE)

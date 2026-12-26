@@ -43,6 +43,7 @@ except ImportError:
 import re
 
 from .base import DocumentChunk
+from pc_monitor import probes
 from .splitter import split_plain, split_table_md
 from .vision import caption_image
 
@@ -77,6 +78,7 @@ class PDFLoader:
             format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
         )
 
+    @probes.watch("document", "pdf")
     async def load(self, path: Path) -> list[DocumentChunk]:
         """
         异步加载单个 PDF 文件。

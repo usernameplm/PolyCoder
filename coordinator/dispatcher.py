@@ -3,6 +3,7 @@
 任务分发器：根据任务计划，按拓扑顺序执行子任务（并行/串行）。
 """
 import asyncio
+import time
 from collections import defaultdict, deque
 from typing import Callable
 from contextvars import ContextVar
@@ -10,7 +11,7 @@ from .context_compactor import compact_context
 from .planner import TaskSpec
 from .replan import _merge_patch, _replan_subgraph, affected_subgraph
 from core.config import settings
-from pc_monitor import meter
+from pc_monitor import meter, probes
 from core.metrics import SessionMetrics, classify_failure, is_missing_context
 from observability.logging import logger
 from observability.metrics import context_compaction_total, context_compaction_saved_chars_total
@@ -90,6 +91,7 @@ def _detect_planning_failures(
     return [tid for tid in wave if tid in planning_skips or is_missing_context(results.get(tid, ""))]
 
 
+@probes.watch("dispatch")
 async def dispatch(
     tasks: list[TaskSpec],
     session_id: str | None = None,
@@ -117,6 +119,7 @@ async def dispatch(
 
     # 建立索引
     spec_by_id = {t.id: t for t in tasks}
+    registered = dict.fromkeys(spec_by_id, time.monotonic())
     scope = desktop_scope.get()
     if scope is not None:
         scope.plan(spec_by_id)
@@ -135,6 +138,8 @@ async def dispatch(
     def record_skip(tid: str, reason: str) -> None:
         # 只传调度器生成的原因，不拿上游异常文本猜分类。网络故障导致的级联跳过不是规划缺陷。
         errors[tid] = reason
+        cause = "network" if tid in network_failures else ("unresolved" if stalled else "blocked")
+        probes.event("dependency", outcome=cause)
         if scope is not None:
             scope.failed(tid, "skipped")
         category = None if tid in network_failures else classify_failure(error=reason)
@@ -181,7 +186,11 @@ async def dispatch(
         # 并行执行这一波次的所有任务
         if runnable:
             coros = [_run_one(spec, results, log, notify, session_id) for spec in runnable]
-            done = await asyncio.gather(*coros, return_exceptions=True)
+            now = time.monotonic()
+            for item in runnable:
+                probes.event("wait", name=item.agent, seconds=now - registered[item.id])
+            with probes.step("wave", size=len(runnable)):
+                done = await asyncio.gather(*coros, return_exceptions=True)
 
             for spec, outcome in zip(runnable, done):
                 if isinstance(outcome, asyncio.CancelledError):
@@ -231,6 +240,8 @@ async def dispatch(
                                 error_type=type(exc).__name__, reason=str(exc)[:200])
                 else:
                     spec_by_id = updated
+                    for new_id in updated.keys() - used_ids:
+                        registered[new_id] = time.monotonic()
                     if report is not None:
                         report.merged += 1
                     if scope is not None:
@@ -299,6 +310,7 @@ async def _prepare_context(
     return raw_context, None
 
 
+@probes.watch("task")
 async def _run_one(
     spec: TaskSpec,
     prior_results: dict[str, str],

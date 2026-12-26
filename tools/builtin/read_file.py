@@ -6,6 +6,7 @@ Coding Agent 最常用的工具——让 Agent 能看到用户的代码文件。
 """
 from pathlib import Path
 from tools.base import BaseTool
+from pc_monitor import probes
 from core.workspace import get_workspace
 
 
@@ -43,24 +44,24 @@ class ReadFileTool(BaseTool):
     async def execute(self, inputs: dict) -> str:
         raw_path = inputs.get("path", "").strip()
         if not raw_path:
-            return "错误：path 不能为空"
+            return probes.tool_error("错误：path 不能为空", "invalid")
 
         # 安全检查：解析绝对路径，确保不超出工作目录。
         # 用 Path 层级判断而非字符串 startswith——后者会把 /ws-evil 误判为在 /ws 内。
         target = (self.workspace / raw_path).resolve()
         if target != self.workspace and self.workspace not in target.parents:
-            return f"错误：禁止访问工作目录之外的文件（路径穿越检测）"
+            return probes.tool_error(f"错误：禁止访问工作目录之外的文件（路径穿越检测）", "error")
 
         if not target.exists():
-            return f"错误：文件不存在：{raw_path}"
+            return probes.tool_error(f"错误：文件不存在：{raw_path}", "error")
 
         if not target.is_file():
-            return f"错误：{raw_path} 是目录，请指定具体文件路径"
+            return probes.tool_error(f"错误：{raw_path} 是目录，请指定具体文件路径", "error")
 
         try:
             text = target.read_text(encoding="utf-8")
         except UnicodeDecodeError:
-            return f"错误：{raw_path} 不是文本文件（可能是二进制文件）"
+            return probes.tool_error(f"错误：{raw_path} 不是文本文件（可能是二进制文件）", "error")
 
         # 返回完整文件内容，不做长度截断。
         # 截断会让 Agent 看到的代码残缺（比如只看到前 200 行就去审查/修改），
