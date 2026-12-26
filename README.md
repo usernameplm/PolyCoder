@@ -97,6 +97,18 @@ Alertmanager 仅监听 `127.0.0.1:9093`。主机、Redis、MySQL 等可选 Expor
 在 `monitoring/targets/infra.yml` 登记，未安装时对应面板保持无数据。飞书群通知默认关闭；
 启用时将获准的机器人地址放在仓库外的 `PC_NOTIFY_SECRETS_DIR/feishu_url`，不要把密钥写入配置或 Git。
 
+### LLM 输出层安全护栏（17.3）
+
+`guardrails/` 在工具执行前检查 Agent 白名单、写入路径和高风险密钥，在所有外部工具结果回填前
+使用每次随机 nonce 边界标记不可信数据，并由子 Agent 系统提示词禁止执行边界内的指令；疑似
+Prompt 注入另记日志和指标，不自动拦截。文本边界和提示词属于软防护，不能替代工具权限与参数校验。
+正常代码示例中的占位符不按真实密钥处理，回复与会话写入前会脱敏。桌面 `code_writer` 仅在自己的
+作用域内保留 `propose_file` 候选权限。
+
+三道闸分别由 `GUARDRAIL_TOOL_POLICY`、`GUARDRAIL_INJECTION_SCAN`、`GUARDRAIL_OUTPUT_REDACT`
+控制，默认全部开启。触发情况通过 `guardrail_*` 日志和 `guardrail_events_total` 指标查看；
+可用 `uv run pytest tests/test_guardrails.py -q` 离线验证，无需真实模型或密钥。
+
 ### 构建与测试
 
 原生壳需要 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/) 和 Rust stable。
@@ -112,7 +124,7 @@ uv run --no-project --python 3.14 --with-requirements desktop_api/requirements.t
   --with pytest --with pytest-asyncio --with python-multipart \
   python -m pytest -q tests/test_desktop*.py tests/test_metrics.py \
   tests/test_failure_classification.py tests/test_context_compactor.py tests/test_replan.py \
-  tests/test_observability.py
+  tests/test_observability.py tests/test_guardrails.py
 ```
 
 ---

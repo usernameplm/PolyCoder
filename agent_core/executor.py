@@ -46,12 +46,16 @@ def is_retry_of(previous: ToolUseBlock, current: ToolUseBlock, tools: list[ToolD
 
 class ToolExecutor:
 
-    def __init__(self, registry, *, on_call=None):
+    def __init__(self, registry, *, agent_name: str | None = None, guardrails=None, on_call=None):
         """
         registry：工具注册表，根据工具名找到工具实现。
+        agent_name：工具白名单使用的子 Agent 名称。
+        guardrails：可选安全护栏，None 表示不启用。
         on_call：可选的执行通知，只传入已注册工具名，不传参数或返回内容。
         """
         self.registry = registry
+        self.agent_name = agent_name
+        self.guardrails = guardrails
         self.on_call = on_call
 
     async def execute_all(self, tool_calls: list[ToolUseBlock]) -> list[ToolResultBlock]:
@@ -91,13 +95,26 @@ class ToolExecutor:
                     is_error=True,
                 )
 
+            if self.guardrails is not None:
+                decision = self.guardrails.check_tool_call(self.agent_name, tool_call.name, tool_call.input)
+                if not decision.allowed:
+                    tool_span.set_attribute("tool.error", "guardrail_denied")
+                    return ToolResultBlock(
+                        tool_use_id=tool_call.id,
+                        content=f"已被安全策略拒绝：{decision.reason}",
+                        is_error=True,
+                    )
+
             try:
                 if self.on_call is not None:
                     self.on_call(tool_call.name)
                 result = await tool.execute(tool_call.input)
+                content = str(result)
+                if self.guardrails is not None:
+                    content = self.guardrails.filter_tool_result(self.agent_name, tool_call.name, content)
                 return ToolResultBlock(
                     tool_use_id=tool_call.id,
-                    content=str(result),
+                    content=content,
                     is_error=False,
                 )
             except Exception as e:

@@ -10,6 +10,7 @@ from agent_core.executor import ToolExecutor
 from coordinator.context_compactor import OUTPUT_CONVENTION
 from core.config import settings
 from core.metrics import FailureCategory, SessionMetrics
+from guardrails import UNTRUSTED_DATA_PROMPT, get_guardrails
 from providers.router import get_provider
 from providers.types import Message, Usage
 from tools.base import BaseTool
@@ -86,6 +87,8 @@ class SubAgent(ABC):
             "如果缺少完成本任务必需的上游任务产出，且无法通过工具获取，请在回复开头输出 "
             "[MISSING_CONTEXT]，简述缺少什么并停止。正常的检索未命中或工具故障不使用此标记。"
         )
+        if settings.guardrail_injection_scan:
+            system = f"{system}\n\n{UNTRUSTED_DATA_PROMPT}"
         if SKILL_INDEX:
             system = f"{system}\n\n{SKILL_INDEX}"
         if settings.context_compaction_enabled:
@@ -103,7 +106,9 @@ class SubAgent(ABC):
         for tool in extra_tools or []:
             registry.register(tool)
 
-        executor = ToolExecutor(registry, on_call=self.on_tool_call)
+        executor = ToolExecutor(
+            registry, agent_name=self.name, guardrails=get_guardrails(), on_call=self.on_tool_call
+        )
 
         result = await run_agent_loop(
             prompt=full_task,

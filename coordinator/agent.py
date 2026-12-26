@@ -13,6 +13,7 @@ from persistence.redis_client import create_redis_client
 from providers.types import Message, Usage
 from core.config import settings
 from core.metrics import SessionMetrics, merge_metrics
+from guardrails import get_guardrails
 
 # 会话存储：JSONL 落盘 + Redis 缓存最近历史（第 10 章）。与 agent/agent.py 用的是
 # 同一套 SessionStore/redis_client 配置，两条架构各自维护自己的 SessionStore 实例，
@@ -47,6 +48,8 @@ class CoordinatorAgent:
         with tracer.start_as_current_span("ask_request", attributes={"session_id": session_id or ""}):
             log = logger.bind(session_id=session_id) if session_id else logger
             log.info("coordinator_start", request=user_request[:80])
+            guard = get_guardrails()
+            guard.scan_user_input(user_request, session_id=session_id)
 
             history: list[Message] | None = None
             if session_id is not None:
@@ -89,6 +92,7 @@ class CoordinatorAgent:
                 changed = results.keys() - {t.id for t in tasks}
                 text = _aggregate(delivered if changed else tasks, results)
 
+            text = guard.filter_output(text)
             if session_id is not None:
                 await _store.append_message(session_id, "assistant", text)
 
@@ -110,6 +114,8 @@ class CoordinatorAgent:
         """
         log = logger.bind(session_id=session_id) if session_id else logger
         log.info("coordinator_stream_start", request=user_request[:80])
+        guard = get_guardrails()
+        guard.scan_user_input(user_request, session_id=session_id)
 
         with tracer.start_as_current_span("ask_stream_request", attributes={"session_id": session_id or ""}):
             history: list[Message] | None = None
@@ -125,6 +131,7 @@ class CoordinatorAgent:
             collected: list[str] = []
 
             def emit(text: str):
+                text = guard.filter_output(text)
                 collected.append(text)
                 queue.put_nowait(text)
 

@@ -12,6 +12,7 @@ from collections.abc import Iterator
 
 from core.config import settings
 from core.metrics import FailureCategory, classify_failure
+from guardrails.injection import unwrap_untrusted
 from providers.types import Message, ToolResultBlock, ToolUseBlock
 from .base import SubAgent
 
@@ -26,7 +27,7 @@ def _search_hits(messages: tuple[Message, ...]) -> Iterator[dict]:
             if not isinstance(block, ToolResultBlock) or block.is_error or block.tool_use_id not in kb_calls:
                 continue
             try:
-                data = json.loads(block.content)
+                data = json.loads(unwrap_untrusted(block.content))
             except ValueError:
                 continue
             if not isinstance(data, dict) or data.get("found") is not True:

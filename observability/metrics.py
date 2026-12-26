@@ -70,6 +70,13 @@ context_compaction_saved_chars_total = Counter(
 )
 
 
+guardrail_events_total = Counter(
+    "guardrail_events_total",
+    "安全护栏触发次数",
+    ["kind", "agent"],
+)
+
+
 # ── 辅助函数 ──────────────────────────────────────────────────────────────────
 
 def record_request(provider: str, model: str, status: str, latency: float, usage=None):

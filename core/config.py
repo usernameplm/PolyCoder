@@ -72,5 +72,9 @@ class Settings(BaseSettings):
     allow_replan: bool = False
     max_replans: int = Field(default=1, ge=0)
 
+    guardrail_tool_policy: bool = True
+    guardrail_injection_scan: bool = True
+    guardrail_output_redact: bool = True
+
 # 全局单例——所有模块都 from core.config import settings 来使用
 settings = Settings()
