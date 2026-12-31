@@ -19,6 +19,7 @@ from pc_monitor import meter, probes
 from core.metrics import SessionMetrics, classify_failure, is_missing_context
 from observability.logging import logger
 from observability.metrics import context_compaction_total, context_compaction_saved_chars_total
+from persistence.run_recorder import StepKind, current_recorder
 from providers.types import Usage
 from tools.base import BaseTool
 from tools.builtin.prior_output import GetPriorOutputTool
@@ -166,6 +167,12 @@ async def dispatch(
         if category:
             dispatch_metrics.dispatch_failures.append(category)
             planning_skips.add(tid)
+        current_recorder().record_skipped(
+            StepKind.SUB_AGENT,
+            agent_name or tid,
+            task_id=tid,
+            reason=reason,
+        )
         log.warning("dispatch_task_skipped", task_id=tid, reason=reason, failure_category=category)
 
     def notify(spec: TaskSpec, text: str) -> None:
@@ -462,9 +469,22 @@ async def _run_one(
         scope = desktop_scope.get()
         if scope is not None:
             scope.start(spec, agent)
-        text, usage, metrics = await meter.measure_agent(spec.agent, agent.run(
-            task=spec.input, context=context or None, extra_tools=extra_tools, session_id=session_id,
-        ))
+        rec = current_recorder()
+        async with rec.step(
+            StepKind.SUB_AGENT,
+            spec.agent,
+            agent_name=spec.agent,
+            task_id=spec.id,
+            input={
+                "task": spec.input,
+                "depends_on": spec.depends_on,
+                "context_keys": list(context.keys()),
+            },
+        ) as step:
+            text, usage, metrics = await meter.measure_agent(spec.agent, agent.run(
+                task=spec.input, context=context or None, extra_tools=extra_tools, session_id=session_id,
+            ))
+            step.finish(output=text, usage=usage)
         if scope is not None:
             scope.end(spec, agent, text)
             if getattr(agent, "candidate", None) is not None and metrics is not None:

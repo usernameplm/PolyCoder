@@ -1,6 +1,7 @@
 .DS_Store
 .env
 .env.docker
+.env.mysql
 .venv/
 __pycache__/
 *.pyc
@@ -10,6 +11,7 @@ workspace/*
 !workspace/__init__.py
 !workspace/metadata.py
 !workspace/manager.py
+workspace2/
 .polycoder-worktrees*/
 .pytest-tmp/
 checkpoints/

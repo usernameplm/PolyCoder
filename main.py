@@ -2,29 +2,35 @@
 main.py — FastAPI Web 服务入口
 
 提供核心接口：
-  POST /ask        → 完整响应（含结构化节点状态与验证结论，18.1.2）
-  GET  /ask/stream → SSE 流式响应（结束前发出唯一一次 run.result，与 /ask 对齐）
-  POST /repo/runs  → 隔离 Git worktree 仓库修复闭环（18.3–18.4）
+  POST /ask                                  → 完整响应（含结构化节点状态与验证结论，18.1.2 + 第 20 章持久化）
+  GET  /ask/stream                           → SSE 流式响应（支持后台解耦执行与 Last-Event-ID 多点续播，20.19）
+  GET  /conversations/* & /runs/*            → 会话历史、运行轨迹树、步骤统计、重连续传与主动停止（第 20 章）
+  POST /repo/runs                            → 隔离 Git worktree 仓库修复闭环（18.3–18.4）
 """
 
 import asyncio
 import json
 import os
-import secrets
 import time
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from coordinator.agent import CoordinatorAgent, AskResult, clear_session, last_stream_result
-from coordinator.results import OverallStatus, VerificationState, ApprovalState
+from coordinator.agent import (
+    AskResult,
+    CoordinatorAgent,
+    _use_db_persistence,
+    clear_session,
+    last_stream_result,
+)
+from coordinator.results import ApprovalState, OverallStatus, VerificationState
+from core.auth import require_auth
 from core.config import settings
 from core.kb_ingest import (
     kb_ingest_lock as _kb_reload_lock,
@@ -45,59 +51,17 @@ from observability.metrics import (
 from observability.tracing import setup_tracing
 from pc_monitor import meter, series
 from pc_monitor.collector import alive, router as ingest_router
+from persistence.api import router as history_router
 from persistence.redis_client import create_redis_client
+from persistence.run_state import ActiveRunExistsError, LockServiceUnavailableError
+from persistence.runtime import (
+    close_persistence,
+    get_run_replicator,
+    init_persistence,
+)
+from persistence.utils import current_trace_id
 from providers.types import Usage
 from tools.builtin.knowledge_base import get_kb_tool
-
-
-# ── 访问控制与输入边界校验（18.1.4–18.1.5）─────────────────────────
-
-_security = HTTPBearer(auto_error=False)
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
-
-
-async def require_auth(
-    request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(_security),
-):
-    """
-    非本机暴露时强制校验 Bearer Token；
-    显式设置 REQUIRE_AUTH=true 时本机也强制校验；
-    本地开发默认本机回环放行（或设 REQUIRE_AUTH=false 关闭）。
-    """
-    env_flag = os.getenv("REQUIRE_AUTH")
-    client_host = request.client.host if request.client else ""
-    is_loopback = client_host in _LOOPBACK_HOSTS
-
-    if env_flag is not None:
-        must_auth = env_flag.strip().lower() != "false"
-        explicitly_enabled = env_flag.strip().lower() == "true"
-    else:
-        must_auth = settings.require_auth or not is_loopback
-        explicitly_enabled = settings.require_auth
-
-    if not must_auth:
-        return None
-
-    env_token = os.getenv("API_TOKEN")
-    expected = env_token if env_token is not None else settings.api_token
-    if not expected:
-        if explicitly_enabled:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="服务端未配置 API_TOKEN",
-            )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="未授权：非本机访问必须配置并携带 Bearer Token",
-        )
-
-    if not credentials or not secrets.compare_digest(credentials.credentials, expected):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="未授权",
-        )
-    return credentials
 
 
 # ── 请求/响应数据格式定义 ──────────────────────────────────────────
@@ -115,15 +79,19 @@ class AskRequest(BaseModel):
         default="web-default",
         description="会话 ID，同一 session_id 的多次请求会共享对话历史",
     )
+    user_id: str = Field(default="", description="可选用户标识（多租户归属校验）")
+    source: str = Field(default="web", description="来源标识：web / cli / feishu / desktop")
 
 
 class AskResponse(BaseModel):
-    """POST /ask 的响应体格式（兼容旧字段，新增 18.1.2 结构化终态字段）"""
+    """POST /ask 的响应体格式（兼容旧字段，含 18.1.2 结构化终态与第 20 章 run_id/message_id）"""
     text: str = Field(default="", description="Agent 的回答")
     session_id: str = Field(default="", description="本次请求使用的会话 ID")
     usage: dict = Field(default_factory=dict, description="Token 用量")
     error: str | None = Field(default=None, description="失败或部分完成时的简短原因")
     request_id: str = Field(default="", description="本次请求的唯一追踪标识")
+    run_id: str | None = Field(default=None, description="持久化运行记录 ID（可查 /runs/{run_id}）")
+    message_id: int | None = Field(default=None, description="assistant 消息 ID（可调 /messages/{id}/feedback）")
     overall_status: OverallStatus = Field(default="completed", description="请求整体状态")
     verification: VerificationState = Field(default="not_required", description="独立验证结论")
     approval: ApprovalState = Field(default="not_required", description="人工采纳状态")
@@ -171,6 +139,8 @@ def _build_ask_response(session_id: str, result: AskResult) -> AskResponse:
             usage=usage,
             error=None,
             request_id=result.request_id or new_request_id(),
+            run_id=result.run_id,
+            message_id=result.message_id,
             overall_status="completed",
             verification="not_required",
             approval="not_required",
@@ -185,6 +155,8 @@ def _build_ask_response(session_id: str, result: AskResult) -> AskResponse:
         usage=usage,
         error=err_msg,
         request_id=outcome.request_id or result.request_id,
+        run_id=result.run_id,
+        message_id=result.message_id,
         overall_status=outcome.overall_status,
         verification=outcome.verification,
         approval=outcome.approval,
@@ -222,6 +194,8 @@ async def lifespan(app: FastAPI):
     workspace = get_workspace()
     workspace.mkdir(parents=True, exist_ok=True)
 
+    await init_persistence()
+
     logger.info("server_starting")
     logger.info("workspace_ready", workspace=str(workspace))
     logger.info("api_docs_url", url="http://localhost:8002/docs")
@@ -252,6 +226,7 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
 
+    await close_persistence()
     await _redis_client.close()
     logger.info("server_shutdown")
 
@@ -260,8 +235,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="PolyCoder Agent API",
-    description="支持多 Provider、结构化结果契约与隔离仓库补丁交付的智能编程服务。",
-    version="0.3.0",
+    description="支持多 Provider、结构化结果契约、会话全链路持久化与多实例续播的智能编程服务。",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -271,8 +246,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "X-PolyCoder-Client"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "X-PolyCoder-Client", "X-User-Id", "Last-Event-ID"],
 )
 
 _static_dir = Path(__file__).resolve().parent / "static"
@@ -280,6 +255,7 @@ if _static_dir.is_dir():
     app.mount("/static", StaticFiles(directory=str(_static_dir)), name="static")
 
 app.include_router(ingest_router)
+app.include_router(history_router)
 series.link_legacy(active_requests, tool_calls_total, alive)
 
 
@@ -297,7 +273,11 @@ async def metrics():
 
 
 @app.post("/ask", response_model=AskResponse, dependencies=[Depends(require_auth)])
-async def ask_endpoint(req: AskRequest, x_polycoder_client: str = Header(default="")) -> AskResponse:
+async def ask_endpoint(
+    req: AskRequest,
+    x_polycoder_client: str = Header(default=""),
+    x_user_id: str = Header(default=""),
+) -> AskResponse:
     try:
         safe_sid = validate_session_id(req.session_id)
     except ValidationError as e:
@@ -305,6 +285,7 @@ async def ask_endpoint(req: AskRequest, x_polycoder_client: str = Header(default
     if not req.question.strip():
         raise HTTPException(status_code=400, detail="question 不能为空白字符串")
 
+    uid = (x_user_id or req.user_id or "").strip()
     start = time.time()
     log = logger.bind(session_id=safe_sid)
     log.info("ask_request_received", question=req.question[:120])
@@ -312,7 +293,12 @@ async def ask_endpoint(req: AskRequest, x_polycoder_client: str = Header(default
     try:
         async with meter.observe("web" if x_polycoder_client == "web" else "api") as obs_report:
             req_id = str(obs_report.key)
-            result = await _coordinator.run(req.question, session_id=safe_sid)
+            result = await _coordinator.run(
+                req.question,
+                session_id=safe_sid,
+                user_id=uid,
+                source=req.source,
+            )
             if not result.request_id:
                 result.request_id = req_id
             if not result.text.strip() and (result.outcome is None or result.outcome.overall_status == "completed"):
@@ -323,6 +309,7 @@ async def ask_endpoint(req: AskRequest, x_polycoder_client: str = Header(default
         log.info(
             "ask_request_done",
             request_id=resp.request_id,
+            run_id=resp.run_id,
             overall_status=resp.overall_status,
             verification=resp.verification,
             elapsed_ms=elapsed_ms,
@@ -335,6 +322,8 @@ async def ask_endpoint(req: AskRequest, x_polycoder_client: str = Header(default
             usage=Usage(input_tokens=result.input_tokens, output_tokens=result.output_tokens),
         )
         return resp
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except Exception as e:
         elapsed_ms = round((time.time() - start) * 1000)
         log.error("ask_request_error", elapsed_ms=elapsed_ms, error=str(e))
@@ -353,11 +342,19 @@ async def ask_endpoint(req: AskRequest, x_polycoder_client: str = Header(default
         )
 
 
+def _is_default_stream_method() -> bool:
+    method = getattr(_coordinator, "ask_stream", None)
+    return getattr(method, "__func__", None) is CoordinatorAgent.ask_stream
+
+
 @app.get("/ask/stream", dependencies=[Depends(require_auth)])
 async def ask_stream_endpoint(
     question: str,
     session_id: str | None = None,
+    user_id: str | None = None,
+    source: str = "web",
     x_polycoder_client: str = Header(default=""),
+    x_user_id: str = Header(default=""),
 ):
     if not question or not question.strip() or len(question) > 32_000:
         raise HTTPException(status_code=400, detail="question 不能为空且长度不超过 32000")
@@ -367,6 +364,92 @@ async def ask_stream_endpoint(
             safe_sid = validate_session_id(session_id)
         except ValidationError as e:
             raise HTTPException(status_code=400, detail=str(e))
+
+    uid = (x_user_id or user_id or "").strip()
+    replicator = get_run_replicator()
+
+    # 当启用持久化 + 运行复制器且携带有效 session_id 时：后台生成与当前 SSE 连接解耦（20.19）
+    if (
+        safe_sid is not None
+        and _use_db_persistence()
+        and replicator is not None
+        and _is_default_stream_method()
+    ):
+        async def _bg_runner(emit_fn, turn_handle):
+            res = await _coordinator._execute_core(
+                question,
+                session_id=safe_sid,
+                span_name="ask_stream_request",
+                entry="stream",
+                user_id=uid,
+                source=source,
+                event_emit=emit_fn,
+                precreated_turn=turn_handle,
+            )
+            resp_model = _build_ask_response(safe_sid, res)
+            return {
+                "answer": res.text,
+                "status": "failed" if resp_model.overall_status == "failed" else "completed",
+                "usage": {"input_tokens": res.input_tokens, "output_tokens": res.output_tokens},
+                "response": resp_model.model_dump(),
+            }
+
+        try:
+            state = await replicator.start_background_run(
+                conversation_id=safe_sid,
+                user_text=question,
+                runner=_bg_runner,
+                user_id=uid,
+                source=source,
+                entry="stream",
+                trace_id=current_trace_id(),
+            )
+        except LockServiceUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ActiveRunExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        async def decoupled_sse_generator():
+            # 客户端断开仅退出本订阅协程，后台 _bg_runner 继续执行到底并落库
+            async for ev in replicator.reconnect(safe_sid, user_id=uid, last_event_id=None):
+                id_prefix = f"id: {ev.event_id}\n" if ev.event_id else ""
+                if ev.event_type == "run.started":
+                    payload = {"type": "run.started", **ev.data}
+                    yield f"{id_prefix}data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                elif ev.event_type == "text.delta":
+                    payload = {"type": "text_delta", "text": ev.data.get("text", "")}
+                    yield f"{id_prefix}data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                elif ev.event_type == "run.end":
+                    resp_dict = ev.data.get("response")
+                    if isinstance(resp_dict, dict):
+                        result_payload = {"type": "run.result", **resp_dict}
+                    else:
+                        result_payload = {
+                            "type": "run.result",
+                            "text": ev.data.get("answer", ""),
+                            "session_id": safe_sid,
+                            "run_id": state.run_id,
+                            "message_id": state.assistant_message_id,
+                            "overall_status": "failed"
+                            if ev.data.get("status") in ("failed", "cancelled", "interrupted")
+                            else "completed",
+                            "error": ev.data.get("error"),
+                        }
+                    yield f"{id_prefix}data: {json.dumps(result_payload, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+
+        return StreamingResponse(
+            decoupled_sse_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-Run-Id": state.run_id,
+            },
+        )
 
     async def event_generator():
         try:
@@ -390,7 +473,6 @@ async def ask_stream_endpoint(
 
                 final_res = last_stream_result.get()
                 if final_res is None:
-                    # 兼容测试中直接替换 ask_stream 生成器的场景
                     if not sent:
                         meter.partial()
                     final_res = AskResult(

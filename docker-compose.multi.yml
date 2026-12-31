@@ -1,0 +1,54 @@
+# docker-compose.multi.yml — 双实例多点流式续播叠加编排（20.19.9）
+# 启动方式：
+#   docker compose -f docker-compose.yml -f docker-compose.multi.yml up -d --build
+# 实例端口：
+#   agent-1 -> http://127.0.0.1:8002
+#   agent-2 -> http://127.0.0.1:8003
+
+services:
+  agent:
+    environment:
+      INSTANCE_ID: "agent-1"
+      RUN_REPLAY_ENABLED: "true"
+      RUN_REPLAY_MODE: "redis"
+      RUN_REPLAY_REDIS_URL: "redis://redis:6379/0"
+      PERSIST_STALE_RUN_SECONDS: "600"
+
+  agent2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: my-agent:latest
+    ports:
+      - "${APP2_PORT:-8003}:8002"
+    env_file:
+      - path: .env.docker
+        required: false
+      - path: .env.mysql
+        required: false
+    environment:
+      INSTANCE_ID: "agent-2"
+      MYSQL_HOST: "${MYSQL_HOST:-mysql}"
+      MYSQL_PORT: "${MYSQL_PORT:-3306}"
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-polycoder}"
+      MYSQL_USER: "${MYSQL_USER:-polycoder}"
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD:-change-me}"
+      RUN_REPLAY_ENABLED: "true"
+      RUN_REPLAY_MODE: "redis"
+      RUN_REPLAY_REDIS_URL: "redis://redis:6379/0"
+      PERSIST_STALE_RUN_SECONDS: "600"
+      # 飞书长连接仅由单实例承载，避免双实例重复消费同一事件
+      FEISHU_APP_ID: ""
+      FEISHU_APP_SECRET: ""
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    restart: unless-stopped
+    volumes:
+      - ./sessions:/app/sessions
+      - ./workspace2:/app/workspace
+      - ./knowledge_base:/app/knowledge_base

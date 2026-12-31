@@ -19,6 +19,18 @@ if [ -n "${REDIS_HOST}" ]; then
     done
 fi
 
+# 等待 MySQL 就绪（最多等 60 秒；Database.open 内部亦有重试与迁移锁）
+if [ -n "${MYSQL_HOST}" ]; then
+    echo "等待 MySQL (${MYSQL_HOST}:${MYSQL_PORT:-3306}) 就绪..."
+    for i in $(seq 1 30); do
+        if uv run python -c "import socket, sys; s = socket.create_connection(('${MYSQL_HOST}', int('${MYSQL_PORT:-3306}')), timeout=2); s.close(); sys.exit(0)" > /dev/null 2>&1; then
+            echo "MySQL 端口已就绪"
+            break
+        fi
+        sleep 2
+    done
+fi
+
 # 单 Worker + 热重载启动（uv run 会用 .venv 里的 uvicorn）
 # 单 worker 也避免了飞书 WebSocket 在多 worker 下各连一次导致的重复处理
 echo "启动：单 Worker，热重载开启"

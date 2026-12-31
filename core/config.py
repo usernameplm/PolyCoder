@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     # Redis
     redis_host: str = "localhost"
     redis_port: int = 6379
+    redis_url: str = ""
 
     # Qdrant（RAG 知识库向量库）：本地跑用 localhost，docker-compose 部署要改成服务名
     # http://qdrant:6333（同一 Docker 网络内用服务名互相访问，不能用 localhost）
@@ -82,6 +83,40 @@ class Settings(BaseSettings):
     guardrail_tool_policy: bool = True
     guardrail_injection_scan: bool = True
     guardrail_output_redact: bool = True
+
+    # ── 对话与运行轨迹持久化（第 20 章，MySQL 8.4）──────────────────────
+    persist_enabled: bool = True
+    persist_sqlite_path: str = ""             # 可选：离线单测或轻量本地 SQLite 路径
+    mysql_host: str = "127.0.0.1"             # Compose 内覆盖为服务名 mysql
+    mysql_port: int = 3306
+    mysql_user: str = "polycoder"
+    mysql_password: str = ""                  # 在 .env / .env.mysql 中填强密码
+    mysql_database: str = "polycoder"
+    persist_db_pool_size: int = 10
+    persist_db_wait_seconds: float = 60
+    persist_history_turns: int = 10
+    persist_history_mode: str = "final_text"  # final_text | with_trace_summary
+    persist_history_max_chars: int = 4000
+    persist_max_field_chars: int = 20000
+    persist_retention_days: int = 30
+    persist_stale_run_seconds: float = 0
+
+    # ── 流式续播与多实例共享运行态（20.19）────────────────────────────
+    instance_id: str = "default"
+    run_replay_enabled: bool = True
+    run_replay_mode: str = "local"            # local | redis
+    run_replay_redis_url: str = ""            # 留空时回退到 redis_url 或 redis://host:port
+    run_event_flush_interval_ms: int = 50
+    run_event_flush_batch_size: int = 32
+    run_checkpoint_interval_ms: int = 1000
+    run_heartbeat_interval_seconds: float = 5.0
+    run_lock_ttl_seconds: float = 30.0
+    run_lock_renew_interval_seconds: float = 10.0
+    run_watchdog_interval_seconds: float = 10.0
+    run_heartbeat_timeout_seconds: float = 35.0
+    run_stream_maxlen: int = 2000
+    run_stream_ttl_seconds: int = 3600
+    run_terminal_meta_ttl_seconds: int = 600
 
 # 全局单例——所有模块都 from core.config import settings 来使用
 settings = Settings()
