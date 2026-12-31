@@ -1,16 +1,20 @@
 # coordinator/dispatcher.py
 """
-任务分发器：根据任务计划，按拓扑顺序执行子任务（并行/串行）。
+任务分发器：根据任务计划，按拓扑顺序执行子任务（并行/串行），
+并为最终计划中的每个节点记录结构化 NodeResult（18.1.2）与请求预算控制（18.2.11）。
 """
 import asyncio
 import time
 from collections import defaultdict, deque
 from typing import Callable
 from contextvars import ContextVar
+from .budget import Budget, BudgetExceeded, current_budget
 from .context_compactor import compact_context
 from .planner import TaskSpec
 from .replan import _merge_patch, _replan_subgraph, affected_subgraph
+from .results import NodeResult, TaskError, TaskStatus
 from core.config import settings
+from core.tracing import get_request_id, scoped_context
 from pc_monitor import meter, probes
 from core.metrics import SessionMetrics, classify_failure, is_missing_context
 from observability.logging import logger
@@ -34,10 +38,6 @@ def _sum_usage(usages: list[Usage]) -> Usage:
 
 
 def _get_sub_agents() -> dict:
-    """
-    返回"agent名称 → SubAgent实例"的映射。
-    ★ 替换点：添加新子 Agent 时在这里注册。
-    """
     from sub_agents.code_writer import CodeWriterAgent
     from sub_agents.code_reviewer import CodeReviewerAgent
     from sub_agents.debugger import DebuggerAgent
@@ -54,7 +54,6 @@ def _get_sub_agents() -> dict:
 
 _agents = None
 
-
 desktop_scope = ContextVar("desktop_scope", default=None)
 
 
@@ -69,15 +68,16 @@ def _get_agent(name: str):
 
 
 def _build_schedule(
-    specs: dict[str, TaskSpec], results: dict[str, str], errors: dict[str, str],
+    specs: dict[str, TaskSpec],
+    settled: set[str],
 ) -> tuple[dict[str, int], dict[str, list[str]], deque[str]]:
     """首次规划或补丁生效后建队。已结算的依赖不会再发出解锁事件。"""
     in_degree: dict[str, int] = {}
     dependents: dict[str, list[str]] = defaultdict(list)
     for task in specs.values():
-        if task.id in results or task.id in errors:
+        if task.id in settled:
             continue
-        pending = [d for d in task.depends_on if d not in results and d not in errors]
+        pending = [d for d in task.depends_on if d not in settled]
         in_degree[task.id] = len(pending)
         for dep in pending:
             dependents[dep].append(task.id)
@@ -99,35 +99,37 @@ async def dispatch(
     allow_replan: bool = False,
     max_replans: int = 1,
     user_request: str | None = None,
+    *,
+    node_results: dict[str, NodeResult] | None = None,
+    budget: Budget | None = None,
 ) -> tuple[dict[str, str], Usage, list[SessionMetrics]]:
-    """
-    按拓扑顺序执行所有任务，返回
-    ({task_id: 结果文字} 的映射, 全部子任务汇总用量, 子任务和调度阶段的指标列表)。
-
-    算法（拓扑排序 + 波次并行）：
-    1. 找出所有没有依赖的任务（入度为 0）→ 波次 1
-    2. 并行执行当前波次
-    3. 可选：在波次末修正规划，复用已完成结果。每次尝试都消耗请求级预算。
-    4. 更新依赖计数，找出新解锁的任务 → 波次 2
-    5. 重复直到所有任务完成
-    """
-    log = logger.bind(session_id=session_id) if session_id else logger
+    log = logger
+    if session_id:
+        log = log.bind(session_id=session_id)
+    if rid := get_request_id():
+        log = log.bind(request_id=rid)
     if not tasks:
         return {}, Usage(), []
 
+    active_budget = budget if budget is not None else current_budget.get()
     log.info("dispatch_start", task_count=len(tasks))
 
-    # 建立索引
     spec_by_id = {t.id: t for t in tasks}
+    plan_version = 1
     registered = dict.fromkeys(spec_by_id, time.monotonic())
     scope = desktop_scope.get()
     if scope is not None:
         scope.plan(spec_by_id)
+
     results: dict[str, str] = {}
     errors: dict[str, str] = {}
+    # 不可作为下游有效输入的节点（含异常、阻塞、[MISSING_CONTEXT]、截断/空响应）
+    unusable_deps: dict[str, str] = {}
+    nodes_map: dict[str, NodeResult] = {}
     network_failures: set[str] = set()
     planning_skips: set[str] = set()
     final_failures: dict[str, str] = {}
+
     replan_enabled = allow_replan and max_replans > 0
     replans_used = 0
     used_ids = set(spec_by_id)
@@ -135,57 +137,85 @@ async def dispatch(
     metrics_parts: list[SessionMetrics] = []
     dispatch_metrics = SessionMetrics(session_id or "anonymous", "任务调度")
 
-    def record_skip(tid: str, reason: str) -> None:
-        # 只传调度器生成的原因，不拿上游异常文本猜分类。网络故障导致的级联跳过不是规划缺陷。
+    def settled_ids() -> set[str]:
+        return set(results) | set(errors) | set(unusable_deps)
+
+    def record_skip(
+        tid: str,
+        reason: str,
+        *,
+        status: TaskStatus = TaskStatus.BLOCKED,
+        code: str = "dependency_blocked",
+    ) -> None:
         errors[tid] = reason
+        unusable_deps[tid] = reason
+        agent_name = spec_by_id[tid].agent if tid in spec_by_id else ""
+        nodes_map[tid] = NodeResult(
+            task_id=tid,
+            agent=agent_name,
+            plan_version=plan_version,
+            status=status,
+            stop_reason=status.value,
+            error=TaskError(code=code, message=reason, retryable=False),
+        )
         cause = "network" if tid in network_failures else ("unresolved" if stalled else "blocked")
         probes.event("dependency", outcome=cause)
         if scope is not None:
             scope.failed(tid, "skipped")
-        category = None if tid in network_failures else classify_failure(error=reason)
+        category = None if (tid in network_failures or status == TaskStatus.SKIPPED) else classify_failure(error=reason)
         if category:
             dispatch_metrics.dispatch_failures.append(category)
             planning_skips.add(tid)
         log.warning("dispatch_task_skipped", task_id=tid, reason=reason, failure_category=category)
 
     def notify(spec: TaskSpec, text: str) -> None:
-        # SSE 无法撤回，只有可能被替换的答复需要暂缓；正常任务仍完成即推送。
         if on_task_done and not (replan_enabled and is_missing_context(text)):
             on_task_done(spec, text)
 
-    in_degree, dependents, ready = _build_schedule(spec_by_id, results, errors)
+    in_degree, dependents, ready = _build_schedule(spec_by_id, settled_ids())
     while True:
-        # 取出当前所有就绪任务（这一批并行执行）
         wave = list(ready)
         ready.clear()
         stalled = not wave
         if stalled:
-            # 缺失依赖或环会让节点永远进不了 ready，作为最后一批阻断任务处理。
-            wave = [tid for tid in spec_by_id if tid not in results and tid not in errors]
+            done_set = settled_ids()
+            wave = [tid for tid in spec_by_id if tid not in done_set]
             if not wave:
                 break
 
-        # 分类：可执行 vs 被阻断（前置任务失败）
-        runnable = []
+        runnable: list[TaskSpec] = []
         for tid in wave:
             if stalled:
                 record_skip(tid, "前置任务不存在或存在循环依赖")
                 continue
             spec = spec_by_id[tid]
             failed_dep = next(
-                (dep for dep in spec.depends_on if dep in errors),
+                (dep for dep in spec.depends_on if dep in errors or dep in unusable_deps),
                 None,
             )
             if failed_dep:
                 if failed_dep in network_failures:
                     network_failures.add(tid)
                 record_skip(tid, f"前置任务 '{failed_dep}' 失败，跳过本任务")
-            else:
-                runnable.append(spec)
+                continue
+            if active_budget is not None:
+                try:
+                    active_budget.start_task()
+                except BudgetExceeded as exc:
+                    record_skip(
+                        tid,
+                        f"执行预算耗尽：{exc}",
+                        status=TaskStatus.SKIPPED,
+                        code="budget_exhausted",
+                    )
+                    continue
+            runnable.append(spec)
 
-        # 并行执行这一波次的所有任务
         if runnable:
-            coros = [_run_one(spec, results, log, notify, session_id) for spec in runnable]
+            coros = [
+                _run_one(spec, results, log, notify, session_id, plan_version=plan_version)
+                for spec in runnable
+            ]
             now = time.monotonic()
             for item in runnable:
                 probes.event("wait", name=item.agent, seconds=now - registered[item.id])
@@ -196,30 +226,99 @@ async def dispatch(
                 if isinstance(outcome, asyncio.CancelledError):
                     raise outcome
                 if isinstance(outcome, Exception):
-                    errors[spec.id] = str(outcome)
+                    reason = str(outcome)
+                    errors[spec.id] = reason
+                    unusable_deps[spec.id] = reason
                     if scope is not None:
                         scope.failed(spec.id, "failed")
-                    if isinstance(outcome, (TimeoutError, ConnectionError)):
+                    is_timeout = isinstance(outcome, TimeoutError)
+                    is_conn = isinstance(outcome, ConnectionError)
+                    is_budget = isinstance(outcome, BudgetExceeded)
+                    if is_timeout or is_conn:
                         network_failures.add(spec.id)
-                    log.error("dispatch_task_error", task_id=spec.id, agent=spec.agent, error=str(outcome))
+                    err_code = (
+                        "timeout"
+                        if is_timeout
+                        else ("budget_exhausted" if is_budget else type(outcome).__name__)
+                    )
+                    nodes_map[spec.id] = NodeResult(
+                        task_id=spec.id,
+                        agent=spec.agent,
+                        plan_version=plan_version,
+                        status=TaskStatus.FAILED,
+                        stop_reason=err_code,
+                        error=TaskError(
+                            code=err_code,
+                            message=reason,
+                            retryable=is_timeout or is_conn,
+                        ),
+                    )
+                    log.error("dispatch_task_error", task_id=spec.id, agent=spec.agent, error=reason)
                 else:
                     text, usage, metrics = outcome
-                    results[spec.id] = text
                     usages.append(usage)
                     if metrics is not None:
                         metrics_parts.append(metrics)
+
+                    loop_stop = (
+                        metrics.loop_stop_reason
+                        if metrics is not None
+                        else ("empty" if not text.strip() else "completed")
+                    )
+                    artifacts = list(metrics.artifact_refs) if metrics is not None else []
+
+                    if is_missing_context(text):
+                        results[spec.id] = text
+                        unusable_deps[spec.id] = text
+                        nodes_map[spec.id] = NodeResult(
+                            task_id=spec.id,
+                            agent=spec.agent,
+                            plan_version=plan_version,
+                            status=TaskStatus.FAILED,
+                            text=text,
+                            stop_reason="missing_context",
+                            error=TaskError("missing_context", text[:200]),
+                            artifact_refs=artifacts,
+                        )
+                    elif loop_stop != "completed":
+                        results[spec.id] = text
+                        unusable_deps[spec.id] = f"节点未正常完成：{loop_stop}"
+                        nodes_map[spec.id] = NodeResult(
+                            task_id=spec.id,
+                            agent=spec.agent,
+                            plan_version=plan_version,
+                            status=TaskStatus.FAILED,
+                            text=text,
+                            stop_reason=loop_stop,
+                            error=TaskError(loop_stop, f"节点 {spec.id} 未正常完成（{loop_stop}）"),
+                            artifact_refs=artifacts,
+                        )
+                        meter.partial()
+                    else:
+                        results[spec.id] = text
+                        nodes_map[spec.id] = NodeResult(
+                            task_id=spec.id,
+                            agent=spec.agent,
+                            plan_version=plan_version,
+                            status=TaskStatus.SUCCEEDED,
+                            text=text,
+                            stop_reason="completed",
+                            artifact_refs=artifacts,
+                        )
 
         bad = _detect_planning_failures(wave, results, planning_skips) if replan_enabled else []
         if bad:
             for tid in bad:
                 if tid in results:
-                    errors[tid] = results.pop(tid)  # 缺上下文的回复不能作为可复用产出
+                    msg = results.pop(tid)
+                    errors[tid] = msg
+                    unusable_deps[tid] = msg
             affected = affected_subgraph(bad, dependents)
             if replans_used < max_replans:
                 report = meter.current.get()
                 if report is not None:
                     report.attempts += 1
-                replans_used += 1  # 空计划、非法补丁和请求异常同样消耗一次机会
+                replans_used += 1
                 try:
                     patch, _, usage, metrics = await _replan_subgraph(
                         [t for t in spec_by_id.values() if t.id in affected],
@@ -230,9 +329,8 @@ async def dispatch(
                     usages.append(usage)
                     if metrics is not None:
                         metrics_parts.append(metrics)
-                    # 模型有时会把原计划的成功步骤一并抄回，只复用它的产出。
                     patch = [t for t in patch if t.id not in results or t != spec_by_id[t.id]]
-                    updated = _merge_patch(patch, spec_by_id, bad, affected, errors, used_ids)
+                    updated = _merge_patch(patch, spec_by_id, bad, affected, errors | unusable_deps, used_ids)
                     if any(_get_agent(t.agent) is None for t in patch):
                         raise ValueError("补丁引用了未注册的子 Agent")
                 except Exception as exc:
@@ -240,6 +338,7 @@ async def dispatch(
                                 error_type=type(exc).__name__, reason=str(exc)[:200])
                 else:
                     spec_by_id = updated
+                    plan_version += 1
                     for new_id in updated.keys() - used_ids:
                         registered[new_id] = time.monotonic()
                     if report is not None:
@@ -248,25 +347,34 @@ async def dispatch(
                         scope.plan(spec_by_id)
                     used_ids.update(updated)
                     for tid in bad:
-                        errors.pop(tid)
-                    in_degree, dependents, ready = _build_schedule(spec_by_id, results, errors)
+                        errors.pop(tid, None)
+                        unusable_deps.pop(tid, None)
+                    in_degree, dependents, ready = _build_schedule(spec_by_id, settled_ids())
                     log.warning("dispatch_replanned", failed=bad, patch_size=len(patch), attempt=replans_used)
-                    continue  # 旧波次已在建队时结算，不能再减一次入度
+                    continue
             else:
                 log.warning("dispatch_replan_exhausted", failed=bad, attempts=replans_used)
 
-            # 兜底：只向用户报告最终失败，不能让下游消费诊断文本或为同一阻断重复规划。
             for tid in bad:
                 final_failures[tid] = f"任务 {tid} 未完成：{errors[tid]}"
+                nodes_map[tid] = NodeResult(
+                    task_id=tid,
+                    agent=spec_by_id[tid].agent if tid in spec_by_id else "",
+                    plan_version=plan_version,
+                    status=TaskStatus.FAILED,
+                    text=final_failures[tid],
+                    stop_reason="replan_exhausted",
+                    error=TaskError("replan_exhausted", errors[tid][:200]),
+                )
                 if on_task_done:
                     on_task_done(spec_by_id[tid], final_failures[tid])
             for tid in affected - set(bad):
                 record_skip(tid, "前置任务未能修复，跳过本任务")
 
-        # 更新依赖计数，解锁下一波次
+        done_now = settled_ids()
         for tid in wave:
             for child_id in dependents[tid]:
-                if child_id in results or child_id in errors:
+                if child_id in done_now:
                     continue
                 in_degree[child_id] -= 1
                 if in_degree[child_id] == 0:
@@ -277,7 +385,22 @@ async def dispatch(
         meter.part(dispatch_metrics, "dispatcher")
         metrics_parts.append(dispatch_metrics)
 
-    if errors or final_failures or any(not v.strip() or is_missing_context(v) for v in results.values()):
+    if node_results is not None:
+        node_results.clear()
+        for tid, spec in spec_by_id.items():
+            if tid in nodes_map:
+                node_results[tid] = nodes_map[tid]
+            else:
+                node_results[tid] = NodeResult(
+                    task_id=tid,
+                    agent=spec.agent,
+                    plan_version=plan_version,
+                    status=TaskStatus.SKIPPED,
+                    stop_reason="not_executed",
+                    error=TaskError("not_executed", "节点未进入执行"),
+                )
+
+    if errors or unusable_deps or final_failures or any(not v.strip() or is_missing_context(v) for v in results.values()):
         meter.partial()
     return results | final_failures, _sum_usage(usages), metrics_parts
 
@@ -290,7 +413,6 @@ async def _prepare_context(
         return raw_context, None
 
     if sum(map(len, raw_context.values())) > settings.context_budget_chars:
-        # 相关性计算可能加载并运行 embedding 模型，不能阻塞同一波次的其他任务。
         report = await asyncio.to_thread(compact_context, spec.input, raw_context)
         truncated = report.truncated_ids
         if truncated:
@@ -317,32 +439,39 @@ async def _run_one(
     log=None,
     on_task_done: Callable[[TaskSpec, str], None] | None = None,
     session_id: str | None = None,
+    *,
+    plan_version: int = 1,
 ) -> tuple[str, Usage, SessionMetrics | None]:
     """执行单个任务，把前置任务的结果注入 context。"""
     if log is None:
         log = logger
-    agent = _get_agent(spec.agent)
-    if agent is None:
-        raise ValueError(f"未知子 Agent：'{spec.agent}'。已注册：{list(_get_sub_agents().keys())}")
+    with scoped_context(session_id=session_id, task_id=spec.id, plan_version=plan_version):
+        agent = _get_agent(spec.agent)
+        if agent is None:
+            raise ValueError(f"未知子 Agent：'{spec.agent}'。已注册：{list(_get_sub_agents().keys())}")
 
-    raw_context = {dep: prior_results[dep] for dep in spec.depends_on if dep in prior_results}
-    context, extra_tools = await _prepare_context(spec, raw_context, log)
+        raw_context = {
+            dep: prior_results[dep]
+            for dep in spec.depends_on
+            if dep in prior_results and not is_missing_context(prior_results[dep])
+        }
+        context, extra_tools = await _prepare_context(spec, raw_context, log)
 
-    # depends_on / context_keys：排查"调度依赖是否正确、前置结果有没有注入"用——
-    # 前者看规划的依赖边，后者看实际拿到的结果键（两者应一致，不一致说明前置任务失败被跳过）
-    log.info("dispatch_task_start", agent=spec.agent, task_id=spec.id,
-             depends_on=spec.depends_on, context_keys=list(context.keys()))
-    scope = desktop_scope.get()
-    if scope is not None:
-        scope.start(spec, agent)
-    text, usage, metrics = await meter.measure_agent(spec.agent, agent.run(
-        task=spec.input, context=context or None, extra_tools=extra_tools, session_id=session_id,
-    ))
-    if scope is not None:
-        scope.end(spec, agent, text)
-    log.info("dispatch_task_done", agent=spec.agent, task_id=spec.id, result_chars=len(text))
-    if on_task_done:
-        # 在这里调用（_run_one 完成的时刻），而不是等 dispatch() 里整个波次的
-        # asyncio.gather 都结束——这样 ask_stream() 才能做到"哪个子任务先跑完就先推送"。
-        on_task_done(spec, text)
-    return text, usage, metrics
+        log.info("dispatch_task_start", agent=spec.agent, task_id=spec.id,
+                 depends_on=spec.depends_on, context_keys=list(context.keys()))
+        scope = desktop_scope.get()
+        if scope is not None:
+            scope.start(spec, agent)
+        text, usage, metrics = await meter.measure_agent(spec.agent, agent.run(
+            task=spec.input, context=context or None, extra_tools=extra_tools, session_id=session_id,
+        ))
+        if scope is not None:
+            scope.end(spec, agent, text)
+            if getattr(agent, "candidate", None) is not None and metrics is not None:
+                metrics.artifact_refs.append(f"desktop_candidate:{spec.id}")
+        log.info("dispatch_task_done", agent=spec.agent, task_id=spec.id, result_chars=len(text))
+        if on_task_done:
+            loop_stop = metrics.loop_stop_reason if metrics is not None else "completed"
+            if loop_stop == "completed":
+                on_task_done(spec, text)
+        return text, usage, metrics

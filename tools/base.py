@@ -9,6 +9,7 @@
   - execute()：实际执行逻辑，返回字符串结果
 """
 from abc import ABC, abstractmethod
+from coordinator.results import TaskError, ToolOutcome
 from providers.types import ToolDefinition
 
 
@@ -91,3 +92,17 @@ class BaseTool(ABC):
             - 只返回 LLM 需要的信息，过滤掉无关字段。
         """
         ...
+
+    async def execute_outcome(self, inputs: dict) -> ToolOutcome:
+        """返回结构化工具执行结果（18.1.2）。
+
+        内置工具覆盖此方法直接填写 exit_code / TaskError；
+        未覆盖的兼容工具委托给 execute()，仅当明确返回 '错误：' 前缀时标记错误。
+        """
+        content = str(await self.execute(inputs))
+        if content.startswith("错误："):
+            return ToolOutcome(
+                content=content,
+                error=TaskError(code="tool_error", message=content[:200]),
+            )
+        return ToolOutcome(content=content)

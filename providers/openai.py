@@ -129,9 +129,11 @@ class OpenAIProvider(BaseProvider):
         ]
 
     def _parse_stop_reason(self, finish_reason: str | None) -> str:
-        # OpenAI 的 "tool_calls" 对应内部的 "tool_use"
+        # OpenAI 的 "tool_calls" 对应内部的 "tool_use"；"length" 统一为 "max_tokens"
         if finish_reason == "tool_calls":
             return "tool_use"
+        if finish_reason in ("length", "max_tokens"):
+            return "max_tokens"
         return finish_reason or "end_turn"
 
     async def chat(
@@ -208,6 +210,7 @@ class OpenAIProvider(BaseProvider):
         yield MessageStart(usage=Usage())
 
         final_usage = Usage()
+        last_finish_reason: str | None = None
 
         async for chunk in await self._client.chat.completions.create(**kwargs):
             if not chunk.choices:
@@ -219,13 +222,15 @@ class OpenAIProvider(BaseProvider):
                 continue
 
             choice = chunk.choices[0]
+            if choice.finish_reason:
+                last_finish_reason = choice.finish_reason
             if choice.delta.content:
                 yield TextDelta(text=choice.delta.content)
 
         if final_usage.input_tokens == 0 and final_usage.output_tokens == 0:
             logger.warning("openai_stream_no_usage", model=self._model)
 
-        yield MessageStop(stop_reason="end_turn", usage=final_usage)
+        yield MessageStop(stop_reason=self._parse_stop_reason(last_finish_reason), usage=final_usage)
 
     @property
     def supports_vision(self) -> bool:

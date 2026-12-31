@@ -14,7 +14,17 @@ from opentelemetry import trace
 
 
 def _inject_trace_id(_, __, event_dict):
-    """从当前 OpenTelemetry Span 提取 trace_id 和 span_id，注入每条日志。"""
+    """从当前 OpenTelemetry Span 和请求追踪上下文提取关联 ID，注入每条日志。"""
+    from core.tracing import get_plan_version, get_request_id, get_session_id, get_task_id
+
+    if rid := get_request_id():
+        event_dict.setdefault("request_id", rid)
+    if sid := get_session_id():
+        event_dict.setdefault("session_id", sid)
+    if tid := get_task_id():
+        event_dict.setdefault("task_id", tid)
+        event_dict.setdefault("plan_version", get_plan_version())
+
     span = trace.get_current_span()
     if span is not None:
         ctx = span.get_span_context()

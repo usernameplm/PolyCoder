@@ -19,6 +19,7 @@ docker-compose 的 bind mount 双向同步到主机的 PolyCoder/PolyCoder/knowl
 import asyncio
 from pathlib import Path
 
+from core.validation import ValidationError, validate_upload_name
 from observability.logging import logger
 from tools.builtin.knowledge_base import get_kb_tool
 
@@ -41,7 +42,13 @@ def validate_kb_file(content: bytes, filename: str) -> tuple[str, bool]:
     拒收时抛 ValueError（消息可直接展示给用户）。文件名只取名字部分，
     杜绝路径穿越（../ 或绝对路径）。
     """
-    safe_name = Path(filename).name
+    raw = (filename or "").strip()
+    if not raw:
+        raise ValueError("文件名不能为空")
+    # 拒绝控制字符和显式路径穿越；浏览器可能带客户端目录前缀时，仍校验基础名合法性
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw) or ".." in Path(raw.replace("\\", "/")).parts:
+        raise ValueError(f"文件名 '{filename}' 包含非法字符或路径穿越")
+    safe_name = validate_upload_name(Path(raw.replace("\\", "/")).name)
     suffix = Path(safe_name).suffix.lower()
     if not safe_name or suffix not in KB_ALLOWED_EXT:
         raise ValueError(

@@ -1,4 +1,5 @@
 # sub_agents/debugger.py
+from tools.builtin.list_dir import ListDirTool
 from tools.builtin.read_file import ReadFileTool
 from tools.builtin.run_python import RunPythonTool
 from tools.builtin.search_code import SearchCodeTool
@@ -37,4 +38,4 @@ class DebuggerAgent(SubAgent):
 
     @property
     def tools(self):
-        return [ReadFileTool(), RunPythonTool(), SearchCodeTool(), WriteFileTool()]
+        return [ReadFileTool(), ListDirTool(), RunPythonTool(), SearchCodeTool(), WriteFileTool()]

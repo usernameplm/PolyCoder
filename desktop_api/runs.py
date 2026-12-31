@@ -102,7 +102,16 @@ class Run:
             "status": self.status,
         }
 
-    def snapshot(self):
+    def snapshot(self, *, disk_stale: bool = False):
+        if self.status == "review":
+            approval = "stale" if disk_stale else "pending"
+        elif self.status == "applied":
+            approval = "accepted"
+        elif self.status == "rejected":
+            approval = "rejected"
+        else:
+            approval = "not_required"
+        verification = "unverified" if self.proposal is not None else "not_required"
         return {
             **self.summary(),
             "seq": self.seq,
@@ -113,6 +122,8 @@ class Run:
             "output": self.output,
             "usage": self.usage,
             "proposal": self.proposal,
+            "verification": verification,
+            "approval": approval,
         }
 
 
@@ -143,7 +154,7 @@ async def execute(run: Run, mode: Literal["mock", "live"]):
         from .live import invoke
 
         async with observe("desktop", run.req.request_id) as report:
-            complete(run, await invoke(run))
+            complete(run, await invoke(run), mode="live")
             if run.status in {"failed", "cancelled"}:
                 report.outcome = "error" if run.status == "failed" else "cancelled"
     except asyncio.CancelledError:
@@ -157,7 +168,7 @@ async def execute(run: Run, mode: Literal["mock", "live"]):
         run.finish("failed", f"执行异常：{type(exc).__name__}")
 
 
-def complete(run: Run, answer: str):
+def complete(run: Run, answer: str, *, mode: Literal["mock", "live"] = "mock"):
     """只允许最新计划中所有任务均完成的单一候选进入审批。"""
     if run.status != "running":
         return
@@ -165,6 +176,11 @@ def complete(run: Run, answer: str):
         run.finish("failed", "存在失败或未交付任务，请检查执行轨迹")
         return
     if not run.candidates:
+        if mode == "live":
+            from coordinator.agent import is_modification_request
+            if is_modification_request(run.req.question):
+                run.finish("failed", "修改请求未提交文件候选（缺少 code_writer 候选产出）")
+                return
         run.finish("done", answer or "本次没有文件修改")
         return
     if len(run.candidates) != 1:

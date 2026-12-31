@@ -10,6 +10,7 @@ from agent_core.executor import ToolExecutor
 from coordinator.context_compactor import OUTPUT_CONVENTION
 from core.config import settings
 from core.metrics import FailureCategory, SessionMetrics
+from core.tracing import get_request_id
 from guardrails import UNTRUSTED_DATA_PROMPT, get_guardrails
 from providers.router import get_provider
 from providers.types import Message, Usage
@@ -30,14 +31,7 @@ class SubAgent(ABC):
     @property
     @abstractmethod
     def system_prompt(self) -> str:
-        """
-        子 Agent 的系统提示词（工作说明书）。
-
-        写作要点：
-        1. 明确角色：你是谁，专注什么领域
-        2. 明确职责：你能做什么，不能做什么
-        3. 输出格式：你的结果应该是什么格式
-        """
+        """子 Agent 的系统提示词（工作说明书）。"""
         ...
 
     @property
@@ -58,30 +52,26 @@ class SubAgent(ABC):
         context: dict[str, str] | None = None,
         session_id: str | None = None,
         extra_tools: list[BaseTool] | None = None,
+        *,
+        max_turns: int = 99,
+        max_tokens: int = 16384,
     ) -> tuple[str, Usage, SessionMetrics | None]:
         """
-        执行任务。
-
-        参数：
-            task    - 任务描述（自然语言）
-            context - 前置任务的结果（由 dispatcher 注入）
-            session_id - 会话标识（用于日志追踪）
-            extra_tools - 仅本次任务可用的工具，如前置产出回溯工具
-
-        返回：
-            (任务结果文字, 本次调用的 Token 用量, 本次循环的会话指标)
+        执行任务。返回 (任务结果文字, 本次调用的 Token 用量, 本次循环的会话指标)。
+        指标中的 loop_stop_reason 与 artifact_refs 同步携带终止原因和产物引用（18.1.2）。
         """
-        log = logger.bind(agent=self.name, session_id=session_id) if session_id else logger.bind(agent=self.name)
+        log = logger.bind(agent=self.name)
+        if session_id:
+            log = log.bind(session_id=session_id)
+        if rid := get_request_id():
+            log = log.bind(request_id=rid)
         log.info("sub_agent_start", task=task[:80])
 
-        # 把上下文注入到任务描述里
         full_task = task
         if context:
             context_str = "\n".join(f"【{k}的结果】\n{v}" for k, v in context.items())
             full_task = f"{task}\n\n参考信息（来自前置任务）：\n{context_str}"
 
-        # system prompt 末尾拼上常驻的技能索引表（只有 name + description，很短）。
-        # 不再做 TF-IDF 搜索、也不预注入任何 Skill 全文——加载与否由 LLM 自己在循环里决定。
         system = (
             f"{self.system_prompt}\n\n"
             "如果缺少完成本任务必需的上游任务产出，且无法通过工具获取，请在回复开头输出 "
@@ -96,9 +86,6 @@ class SubAgent(ABC):
 
         provider = get_provider()
 
-        # 使用 Agentic Loop 执行任务。
-        # 把 get_skill_guide 工具恒定加入注册表（和子类自己的 tools 合并），这样每个子 Agent
-        # 都能按需加载 Skill；registry 恒非空、executor 恒有效。
         registry = ToolRegistry()
         registry.register(get_skill_guide_tool())
         for tool in self.tools:
@@ -116,17 +103,16 @@ class SubAgent(ABC):
             system=system,
             tools=registry.get_all_definitions(),
             executor=executor,
-            max_turns=99,
-            # 输出预算给到 16k：推理型模型（如 DeepSeek v4 / Claude 思考模式）会先产出
-            # 大段 thinking 块再写正文，默认 4096 会在思考阶段就被截断——表现为
-            # 子 Agent 跑完多轮工具调用后"完成"却返回空文本。16k 在 DeepSeek 与
-            # Claude 的输出上限之内，普通模型也只按实际用量计费。
-            max_tokens=16384,
+            max_turns=max_turns,
+            max_tokens=max_tokens,
             session_id=session_id,
             agent_name=self.name,
             classify_answer=self.classify_answer,
         )
 
-        log.info("sub_agent_done", result_chars=len(result.text))
-        # 返回三元组：文字 + 用量 + 本次 loop 的指标（15 章埋点，供 Coordinator 合并）
+        log.info(
+            "sub_agent_done",
+            result_chars=len(result.text),
+            stop_reason=getattr(result, "stop_reason", "completed"),
+        )
         return result.text, result.total_usage, result.metrics

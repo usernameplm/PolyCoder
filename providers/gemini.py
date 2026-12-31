@@ -108,6 +108,10 @@ class GeminiProvider(BaseProvider):
         stop_reason = "end_turn"
 
         for candidate in response.candidates:
+            finish = getattr(candidate, "finish_reason", None)
+            finish_name = getattr(finish, "name", str(finish or "")).upper()
+            if finish_name == "MAX_TOKENS" or finish == 2:
+                stop_reason = "max_tokens"
             for part in candidate.content.parts:
                 if hasattr(part, "text") and part.text:
                     content.append(TextBlock(text=part.text))

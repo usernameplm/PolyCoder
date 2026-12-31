@@ -1,4 +1,5 @@
 # sub_agents/code_reviewer.py
+from tools.builtin.list_dir import ListDirTool
 from tools.builtin.read_file import ReadFileTool
 from tools.builtin.search_code import SearchCodeTool
 from .base import SubAgent
@@ -35,4 +36,4 @@ class CodeReviewerAgent(SubAgent):
 
     @property
     def tools(self):
-        return [ReadFileTool(), SearchCodeTool()]
+        return [ReadFileTool(), ListDirTool(), SearchCodeTool()]

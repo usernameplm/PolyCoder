@@ -6,7 +6,12 @@ __pycache__/
 *.pyc
 *.tar
 sessions/
-workspace/
+workspace/*
+!workspace/__init__.py
+!workspace/metadata.py
+!workspace/manager.py
+.polycoder-worktrees*/
+.pytest-tmp/
 logs/
 qdrant_storage/
 apps/desktop/node_modules/

@@ -17,10 +17,11 @@ AgentName = Literal["code_writer", "code_reviewer", "debugger", "test_writer",
                     "knowledge_agent", "other"]
 ToolName = Literal["read_file", "write_file", "list_dir", "run_python", "search_code",
                    "get_skill_guide", "search_knowledge_base", "get_prior_output",
-                   "propose_file", "other"]
+                   "propose_file", "apply_edit", "create_file", "delete_file", "other"]
 Result = Literal["ok", "error", "timeout", "cancelled", "direct", "fallback",
                  "json_error", "invalid", "blocked", "unresolved", "network",
-                 "truncated", "empty", "max_turns", "aborted", "hit", "miss", "empty_index"]
+                 "truncated", "empty", "max_turns", "aborted", "context_exhausted",
+                 "hit", "miss", "empty_index"]
 NAMES = set(get_args(AgentName)) | set(get_args(ToolName)) | {"text", "pdf", "image"}
 MAINT = {"document", "load", "index"}
 SPANS = {"plan", "replan", "dispatch", "wave", "task", "rag", "embed", "vector",
@@ -138,7 +139,7 @@ def watch(stage: Stage, name="other"):
                     p.outcome = "direct" if reply else "empty"
             elif stage == "loop":
                 p.size = result.turn_count
-                if result.stop_reason in {"max_turns", "aborted"}:
+                if result.stop_reason in {"max_turns", "aborted", "truncated", "empty", "context_exhausted"}:
                     from .meter import partial
                     p.outcome = result.stop_reason
                     partial()

@@ -81,6 +81,15 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
             raise HTTPException(404, "运行不存在或服务已重启")
         return jobs[run_id]
 
+    def snap(run: Run) -> dict:
+        stale = False
+        if run.status == "review":
+            try:
+                stale = files.read(run.req.file_id)["version"] != run.req.base_version
+            except HTTPException:
+                stale = True
+        return run.snapshot(disk_stale=stale)
+
     @api.get("/workspace")
     async def workspace():
         return {
@@ -128,7 +137,7 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
 
     @api.get("/runs/{run_id}")
     async def get_run(run_id: str):
-        return find(run_id).snapshot()
+        return snap(find(run_id))
 
     @api.get("/runs/{run_id}/events")
     async def events(run_id: str, last_event_id: int = Header(default=0, ge=0)):
@@ -142,7 +151,7 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
                 changed, seq = run.changed, run.seq
                 terminal = run.status != "running"
                 if seq > cursor:
-                    data = json.dumps(run.snapshot(), ensure_ascii=False, separators=(",", ":"))
+                    data = json.dumps(snap(run), ensure_ascii=False, separators=(",", ":"))
                     yield f"id: {seq}\nevent: snapshot\ndata: {data}\n\n"
                     cursor = seq
                 if terminal:
@@ -165,7 +174,7 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
             run.finish("cancelled", "已请求取消，未写入文件")
             if run.worker:
                 run.worker.cancel()
-        return run.snapshot()
+        return snap(run)
 
     @api.post("/runs/{run_id}/decision")
     async def decide(run_id: str, body: Decision):
@@ -176,7 +185,7 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
                 raise HTTPException(409, "候选版本不匹配")
             target = {"accept": "applied", "reject": "rejected", "undo": "undone"}[body.action]
             if run.status == target:
-                return run.snapshot()
+                return snap(run)
             if run.status != ("applied" if body.action == "undo" else "review"):
                 raise HTTPException(409, "当前状态不允许这一操作")
             if body.action == "accept":
@@ -184,7 +193,7 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
             elif body.action == "undo":
                 files.save(run.req.file_id, p["proposal_version"], p["before"])
             run.finish(target, run.output)
-            return run.snapshot()
+            return snap(run)
 
     install_monitor(api, token)  # 继承配对认证，再校验独立的只读权限
     app.include_router(api)

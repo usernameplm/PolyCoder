@@ -125,6 +125,12 @@ class SessionMetrics:
     dispatch_failures: list[FailureCategory] = field(default_factory=list)
     """调度阶段被跳过的任务没有 LLM 轮次或工具调用，单独计数，避免虚增用量。"""
 
+    loop_stop_reason: str = "completed"
+    """本次 Agentic Loop 的最终停止原因（completed / truncated / empty / max_turns / aborted / context_exhausted）。"""
+
+    artifact_refs: list[str] = field(default_factory=list)
+    """本次子任务生成的结构化产物引用列表（如 patch_id / report_id）。"""
+
     def mark_end(self) -> None:
         """会话结束时调用一次，冻结端到端耗时。
         ⚠️ 必须显式冻结：否则 total_duration_ms 会一直读 time.time()，
@@ -303,6 +309,9 @@ def merge_metrics(session_id: str, question: str, parts: list[SessionMetrics]) -
         merged.turns.extend(part.turns)
         merged.tool_records.extend(part.tool_records)
         merged.dispatch_failures.extend(part.dispatch_failures)
+        merged.artifact_refs.extend(part.artifact_refs)
+        if part.loop_stop_reason != "completed" and merged.loop_stop_reason == "completed":
+            merged.loop_stop_reason = part.loop_stop_reason
     starts = [p._start_time for p in parts]
     ends = [p._end_time for p in parts if p._end_time is not None]
     if starts:

@@ -108,14 +108,22 @@ class ToolExecutor:
             try:
                 if self.on_call is not None:
                     self.on_call(tool_call.name)
-                result = await tool.execute(tool_call.input)
-                content = str(result)
-                if self.guardrails is not None:
+                if hasattr(tool, "execute_outcome"):
+                    outcome = await tool.execute_outcome(tool_call.input)
+                    content = outcome.content
+                    ok = outcome.ok
+                else:
+                    result = await tool.execute(tool_call.input)
+                    content = str(result)
+                    ok = True
+                if ok and self.guardrails is not None:
                     content = self.guardrails.filter_tool_result(self.agent_name, tool_call.name, content)
+                if not ok:
+                    tool_span.set_attribute("tool.error", "outcome_failed")
                 return ToolResultBlock(
                     tool_use_id=tool_call.id,
                     content=content,
-                    is_error=False,
+                    is_error=not ok,
                 )
             except Exception as e:
                 if isinstance(e, TimeoutError):

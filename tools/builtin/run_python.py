@@ -18,6 +18,8 @@
 import asyncio
 import sys
 import textwrap
+from pathlib import Path
+from coordinator.results import TaskError, ToolOutcome
 from tools.base import BaseTool
 from pc_monitor import probes
 from core.workspace import get_workspace
@@ -30,6 +32,13 @@ _BLOCKED_IMPORTS = [
 
 
 class RunPythonTool(BaseTool):
+
+    def __init__(self, workspace: str | Path | None = None):
+        self._workspace = Path(workspace).resolve() if workspace is not None else None
+
+    @property
+    def workspace(self) -> Path:
+        return self._workspace if self._workspace is not None else get_workspace()
 
     @property
     def name(self) -> str:
@@ -63,26 +72,36 @@ class RunPythonTool(BaseTool):
             "required": ["code"],
         }
 
-    async def execute(self, inputs: dict) -> str:
-        code = inputs.get("code", "").strip()
-        timeout = min(int(inputs.get("timeout", 10)), 30)
+    async def execute_outcome(self, inputs: dict) -> ToolOutcome:
+        code = str(inputs.get("code", "")).strip()
+        try:
+            timeout = min(max(1, int(inputs.get("timeout", 10))), 30)
+        except (TypeError, ValueError):
+            msg = probes.tool_error("错误：timeout 必须是整数", "invalid")
+            return ToolOutcome(content=msg, error=TaskError("invalid_arguments", msg))
 
         if not code:
-            return probes.tool_error("错误：code 不能为空", "invalid")
+            msg = probes.tool_error("错误：code 不能为空", "invalid")
+            return ToolOutcome(content=msg, error=TaskError("invalid_arguments", msg))
 
         # 简单安全检查
         for blocked in _BLOCKED_IMPORTS:
             if blocked in code:
-                return probes.tool_error(f"错误：代码包含被禁止的操作（{blocked}），出于安全考虑无法执行", "error")
+                msg = probes.tool_error(f"错误：代码包含被禁止的操作（{blocked}），出于安全考虑无法执行", "error")
+                return ToolOutcome(content=msg, error=TaskError("blocked_operation", msg))
 
         # 用 asyncio.create_subprocess_exec 在子进程运行，隔离环境
         # cwd 设为统一工作目录：代码里的相对路径都相对工作目录，和其他工具一致
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", textwrap.dedent(code),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(get_workspace()),
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", textwrap.dedent(code),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(self.workspace),
+            )
+        except OSError as exc:
+            msg = probes.tool_error(f"错误：无法启动 Python 子进程：{exc}", "error")
+            return ToolOutcome(content=msg, error=TaskError("spawn_failed", msg))
 
         try:
             stdout, stderr = await asyncio.wait_for(
@@ -90,7 +109,13 @@ class RunPythonTool(BaseTool):
             )
         except asyncio.TimeoutError:
             proc.kill()
-            return probes.tool_error(f"错误：代码执行超时（>{timeout}s），进程已终止", "timeout")
+            await proc.communicate()
+            msg = probes.tool_error(f"错误：代码执行超时（>{timeout}s），进程已终止", "timeout")
+            return ToolOutcome(
+                content=msg,
+                exit_code=-1,
+                error=TaskError("timeout", msg, retryable=True),
+            )
 
         output_parts = []
         if stdout:
@@ -100,5 +125,15 @@ class RunPythonTool(BaseTool):
         if proc.returncode != 0:
             probes.mark("error", "tool")
             output_parts.append(f"[退出码] {proc.returncode}")
+            content = "\n".join(output_parts)
+            return ToolOutcome(
+                content=content,
+                exit_code=proc.returncode,
+                error=TaskError("exit_nonzero", f"Python 进程退出码 {proc.returncode}"),
+            )
 
-        return "\n".join(output_parts) if output_parts else "[无输出，代码执行成功]"
+        content = "\n".join(output_parts) if output_parts else "[无输出，代码执行成功]"
+        return ToolOutcome(content=content, exit_code=0)
+
+    async def execute(self, inputs: dict) -> str:
+        return (await self.execute_outcome(inputs)).content

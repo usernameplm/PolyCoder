@@ -1,6 +1,8 @@
 # sub_agents/code_writer.py
+from tools.builtin.list_dir import ListDirTool
 from tools.builtin.read_file import ReadFileTool
 from tools.builtin.run_python import RunPythonTool
+from tools.builtin.search_code import SearchCodeTool
 from tools.builtin.write_file import WriteFileTool
 from .base import SubAgent
 
@@ -36,4 +38,4 @@ class CodeWriterAgent(SubAgent):
 
     @property
     def tools(self):
-        return [ReadFileTool(), RunPythonTool(), WriteFileTool()]
+        return [ReadFileTool(), ListDirTool(), SearchCodeTool(), RunPythonTool(), WriteFileTool()]

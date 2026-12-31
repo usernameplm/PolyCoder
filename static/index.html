@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>PolyCoder Test</title>
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+    <script type="module" src="/static/markdown.js"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f5f5; display: flex; flex-direction: column; height: 100vh; }
@@ -34,6 +36,8 @@
         .msg.assistant blockquote { border-left: 3px solid #ddd; padding-left: 12px; margin: 8px 0; color: #666; }
         .msg.assistant hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
         .msg.assistant a { color: #007aff; }
+        .status-banner { margin-top: 8px; padding: 6px 10px; border-radius: 6px; font-size: 12px; background: #fff8e1; color: #8d6e00; }
+        .status-banner.failed { background: #ffebee; color: #c62828; }
 
         .toolbar { display: flex; gap: 8px; padding: 10px 16px; background: #fff; border-top: 1px solid #ddd; align-items: center; }
         #input { flex: 1; padding: 10px 14px; border: 1px solid #ccc; border-radius: 20px; font-size: 14px; outline: none; resize: none; }
@@ -74,12 +78,10 @@
 
     <script>
         const BASE = window.location.origin;
-        let markedReady = false;
 
-        // 会话 ID：同一浏览器多次打开页面复用同一个，Agent 才能记住上下文（第 10 章）
         function getSessionId() {
             let id = localStorage.getItem('session_id');
-            if (!id) {
+            if (!id || !/^[a-zA-Z0-9_\-.]{1,128}$/.test(id)) {
                 id = crypto.randomUUID();
                 localStorage.setItem('session_id', id);
             }
@@ -87,13 +89,10 @@
         }
         const SESSION_ID = getSessionId();
 
-        // 等待 marked 加载完成
         if (typeof marked !== 'undefined') {
             marked.setOptions({ breaks: true, gfm: true });
-            markedReady = true;
         }
 
-        // 健康检查
         fetch(BASE + '/health')
             .then(r => r.json())
             .then(() => {
@@ -114,12 +113,28 @@
             }
         });
 
+        function escapeText(text) {
+            return String(text || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+        }
+
+        // 18.1.6：统一经过严格 HTML 白名单消毒后才允许写入 innerHTML
         function renderMarkdown(text) {
-            if (typeof marked !== 'undefined' && marked.parse) {
-                return marked.parse(text);
+            if (typeof window.renderSafeMarkdown === 'function') {
+                return window.renderSafeMarkdown(text);
             }
-            // fallback: 纯文本
-            return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            return escapeText(text);
+        }
+
+        function setErrorText(container, prefix, message) {
+            container.textContent = '';
+            const span = document.createElement('span');
+            span.style.color = 'red';
+            span.textContent = prefix + (message || '');
+            container.appendChild(span);
         }
 
         function addMsg(role, text) {
@@ -153,11 +168,22 @@
             const assistantDiv = addMsg('assistant', '');
             const start = Date.now();
 
-            function finish(text) {
+            function finish(text, outcome) {
                 const timeStr = (Date.now() - start) / 1000;
-                assistantDiv.innerHTML =
-                    (text ? renderMarkdown(text) : '（空响应）') +
-                    '<div class="footer-time">' + timeStr.toFixed(1) + 's</div>';
+                assistantDiv.innerHTML = text ? renderMarkdown(text) : '（空响应）';
+                if (outcome && outcome.overall_status && outcome.overall_status !== 'completed') {
+                    const banner = document.createElement('div');
+                    banner.className = 'status-banner' + (outcome.overall_status === 'failed' ? ' failed' : '');
+                    banner.textContent =
+                        '状态：' + outcome.overall_status +
+                        ' · 验证：' + (outcome.verification || 'unverified') +
+                        (outcome.error ? ' · ' + outcome.error : '');
+                    assistantDiv.appendChild(banner);
+                }
+                const footer = document.createElement('div');
+                footer.className = 'footer-time';
+                footer.textContent = timeStr.toFixed(1) + 's';
+                assistantDiv.appendChild(footer);
                 assistantDiv.scrollIntoView({ behavior: 'smooth' });
             }
 
@@ -166,22 +192,38 @@
                     const url = BASE + '/ask/stream?question=' + encodeURIComponent(question) +
                         '&session_id=' + encodeURIComponent(SESSION_ID);
                     const resp = await fetch(url, { headers: { 'X-PolyCoder-Client': 'web' } });
+                    if (!resp.ok) {
+                        setErrorText(assistantDiv, '错误：HTTP ', String(resp.status));
+                        setButtons(false);
+                        return;
+                    }
                     const reader = resp.body.getReader();
                     const decoder = new TextDecoder();
                     let text = '';
                     let buffer = '';
+                    let finalOutcome = null;
+
+                    const handleFrame = (rawData) => {
+                        if (!rawData || rawData === '[DONE]') return;
+                        try {
+                            const json = JSON.parse(rawData);
+                            if (json.type === 'text_delta') {
+                                text += json.text;
+                                assistantDiv.innerHTML = renderMarkdown(text);
+                                assistantDiv.scrollIntoView({ behavior: 'smooth' });
+                            } else if (json.type === 'run.result') {
+                                finalOutcome = json;
+                            } else if (json.type === 'error') {
+                                finalOutcome = { overall_status: 'failed', verification: 'not_required', error: json.message };
+                            }
+                        } catch (e) {}
+                    };
 
                     while (true) {
                         const { done, value } = await reader.read();
                         if (done) {
                             if (buffer.startsWith('data: ')) {
-                                const d = buffer.slice(6);
-                                if (d !== '[DONE]') {
-                                    try {
-                                        const json = JSON.parse(d);
-                                        if (json.type === 'text_delta') text += json.text;
-                                    } catch(e) {}
-                                }
+                                handleFrame(buffer.slice(6));
                             }
                             break;
                         }
@@ -189,21 +231,12 @@
                         const lines = buffer.split('\n');
                         buffer = lines.pop() || '';
                         for (const line of lines) {
-                            if (!line.startsWith('data: ')) continue;
-                            const data = line.slice(6);
-                            if (data === '[DONE]') continue;
-                            try {
-                                const json = JSON.parse(data);
-                                if (json.type === 'text_delta') {
-                                    text += json.text;
-                                    // 流式模式下用纯文本展示，避免未闭合的 Markdown 语法闪烁
-                                    assistantDiv.innerHTML = renderMarkdown(text);
-                                    assistantDiv.scrollIntoView({ behavior: 'smooth' });
-                                }
-                            } catch(e) {}
+                            if (line.startsWith('data: ')) {
+                                handleFrame(line.slice(6));
+                            }
                         }
                     }
-                    finish(text);
+                    finish(text, finalOutcome);
                 } else {
                     const resp = await fetch(BASE + '/ask', {
                         method: 'POST',
@@ -211,18 +244,19 @@
                         body: JSON.stringify({ question, session_id: SESSION_ID }),
                     });
                     if (!resp.ok) {
-                        assistantDiv.innerHTML = '错误：HTTP ' + resp.status;
+                        setErrorText(assistantDiv, '错误：HTTP ', String(resp.status));
+                        setButtons(false);
                         return;
                     }
                     const data = await resp.json();
-                    if (data.error) {
-                        assistantDiv.innerHTML = '<span style="color:red">错误：' + data.error + '</span>';
+                    if (data.overall_status === 'failed' && !data.text) {
+                        setErrorText(assistantDiv, '错误：', data.error || '请求失败');
                     } else {
-                        finish(data.text);
+                        finish(data.text, data);
                     }
                 }
             } catch (e) {
-                assistantDiv.innerHTML = '<span style="color:red">请求失败：' + e.message + '</span>';
+                setErrorText(assistantDiv, '请求失败：', e.message);
             }
             setButtons(false);
         }
@@ -240,8 +274,6 @@
             }
         }
 
-        // 上传文档到知识库：选文件 → POST /kb/upload（multipart，可多选）→ 服务端
-        // 校验白名单/大小 → 写盘 → 自动重建索引。上传即入库，不经过对话和 LLM。
         async function uploadKBFiles(input) {
             const files = input.files;
             if (!files || files.length === 0) return;
@@ -268,11 +300,9 @@
                 alert('请求失败：' + e.message);
             }
             setTimeout(() => { btn.disabled = false; btn.textContent = '上传文档'; }, 2000);
-            input.value = '';   // 清空选择，允许再次上传同名文件
+            input.value = '';
         }
 
-        // 重建知识库：往 knowledge_base/ 目录增删文档后调用 POST /kb/reload 热更新索引。
-        // 全量重建（PDF 解析 + embedding）耗时可能较长，期间按钮保持禁用防重复触发。
         async function reloadKB() {
             const btn = document.getElementById('btn-kb-reload');
             btn.disabled = true;
@@ -297,7 +327,6 @@
                 btn.textContent = '重建知识库';
             }, 2000);
         }
-
     </script>
 </body>
 </html>

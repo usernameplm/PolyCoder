@@ -31,20 +31,15 @@ import asyncio
 import json
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from sentence_transformers import CrossEncoder, SentenceTransformer
-from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, VectorParams, PointStruct
-from rank_bm25 import BM25Okapi
-
-import torch
+if TYPE_CHECKING:
+    from sentence_transformers import CrossEncoder, SentenceTransformer
+    from rank_bm25 import BM25Okapi
 
 from tools.base import BaseTool
 from pc_monitor import probes
 from tools.document_loaders.base import DocumentChunk
-from tools.document_loaders.text_loader import TextLoader
-from tools.document_loaders.pdf_loader import PDFLoader
-from tools.document_loaders.image_loader import ImageLoader
 from providers.types import ToolDefinition
 
 
@@ -53,12 +48,12 @@ from providers.types import ToolDefinition
 _EMBED_MODEL_NAME = "BAAI/bge-small-zh-v1.5"
 _EMBED_DIM = 512  # bge-small-zh-v1.5 输出维度
 _RRF_K = 60       # RRF 融合常数（业界惯例；越大越平滑，越小越偏向头部名次）
-_embedder: SentenceTransformer | None = None
+_embedder: "SentenceTransformer | None" = None
 
 # RRF 融合后进入 Cross-Encoder 重排的候选数：比 top_k（3~5）宽、比召回（30+30）窄——
 # 漏斗腰部。20 个候选 CPU 精排约 0.5~1s；调小到 10 可减半时延（质量略降）。
 _RERANK_N = 20
-_reranker: CrossEncoder | None = None
+_reranker: "CrossEncoder | None" = None
 
 
 def _tokenize(text: str) -> list[str]:
@@ -67,10 +62,11 @@ def _tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+|[一-鿿]", text.lower())
 
 
-def _get_embedder() -> SentenceTransformer:
+def _get_embedder() -> "SentenceTransformer":
     """懒加载 embedding 模型。首次调用会自动从 HuggingFace 下载权重并缓存到本地。"""
     global _embedder
     if _embedder is None:
+        from sentence_transformers import SentenceTransformer
         # 首次加载耗时几秒；normalize_embeddings 在 encode 时开启，配合 cosine 距离
         _embedder = SentenceTransformer(_EMBED_MODEL_NAME)
     return _embedder
@@ -87,7 +83,7 @@ def _embed(texts: list[str]) -> list[list[float]]:
     return vectors.tolist()
 
 
-def get_reranker() -> CrossEncoder:
+def get_reranker() -> "CrossEncoder":
     """懒加载 Cross-Encoder 重排模型（进程内单例，避免重复加载 ~1.1GB 权重）。
 
     首次调用需读盘/下载权重（数秒），之后复用。模型名来自 settings.rerank_model
@@ -95,6 +91,7 @@ def get_reranker() -> CrossEncoder:
     """
     global _reranker
     if _reranker is None:
+        from sentence_transformers import CrossEncoder
         from core.config import settings
         _reranker = CrossEncoder(
             settings.rerank_model,
@@ -130,24 +127,22 @@ class KnowledgeBaseTool(BaseTool):
     ):
         self.kb_dir = Path(kb_dir)
         self.collection = collection
+        self._qdrant_url = qdrant_url
         self._docs: list[DocumentChunk] = []
-        self._bm25: BM25Okapi | None = None   # 稀疏索引，_build_index 时现建
+        self._bm25: "BM25Okapi | None" = None   # 稀疏索引，_build_index 时现建
         self._loaded = False
-        # 构建互斥锁：后台预热（服务启动时）与首次用户调用并发触发 ensure_loaded 时，
-        # 后来的在锁上排队等先来的构建完成，而不是并发重复构建——重复跑会互相
-        # recreate Qdrant 集合、清掉对方刚写入的数据。_loaded=True 走锁外快路径，零开销。
         self._load_lock = asyncio.Lock()
+        self._qdrant_client = None
 
-        self._text_loader = TextLoader()
-        self._pdf_loader = PDFLoader()
-        self._image_loader = ImageLoader()
-
-        # 连接 Qdrant（Docker 起的本地服务，见 15.4）。
-        # 也可传 ":memory:" 走纯内存模式，适合测试/演示不想起容器的场景。
-        if qdrant_url == ":memory:":
-            self._qdrant = QdrantClient(":memory:")
-        else:
-            self._qdrant = QdrantClient(url=qdrant_url)
+    @property
+    def _qdrant(self):
+        if self._qdrant_client is None:
+            from qdrant_client import QdrantClient
+            if self._qdrant_url == ":memory:":
+                self._qdrant_client = QdrantClient(":memory:")
+            else:
+                self._qdrant_client = QdrantClient(url=self._qdrant_url)
+        return self._qdrant_client
 
     async def ensure_loaded(self):
         """延迟加载：第一次被调用时触发文档加载 + 建两路索引（向量+BM25），之后直接返回。
@@ -173,13 +168,21 @@ class KnowledgeBaseTool(BaseTool):
             print(f"  [KnowledgeBase] 目录不存在：{self.kb_dir}")
             return
 
+        from tools.document_loaders.text_loader import TextLoader
+        from tools.document_loaders.pdf_loader import PDFLoader
+        from tools.document_loaders.image_loader import ImageLoader
+
+        text_loader = TextLoader()
+        pdf_loader = PDFLoader()
+        image_loader = ImageLoader()
+
         text_paths = (
             sorted(self.kb_dir.rglob("*.txt")) +
             sorted(self.kb_dir.rglob("*.md"))
         )
         pdf_paths = sorted(self.kb_dir.rglob("*.pdf"))
         image_paths = []
-        for ext in self._image_loader.SUPPORTED_EXTENSIONS:
+        for ext in image_loader.SUPPORTED_EXTENSIONS:
             image_paths.extend(sorted(self.kb_dir.rglob(f"*{ext}")))
 
         total = len(text_paths) + len(pdf_paths) + len(image_paths)
@@ -187,18 +190,18 @@ class KnowledgeBaseTool(BaseTool):
               f"（文本 {len(text_paths)}，PDF {len(pdf_paths)}，图片 {len(image_paths)}）")
 
         for path in text_paths:
-            self._docs.extend(self._text_loader.load(path))
+            self._docs.extend(text_loader.load(path))
 
         if pdf_paths:
             pdf_results = await asyncio.gather(*[
-                self._pdf_loader.load(path) for path in pdf_paths
+                pdf_loader.load(path) for path in pdf_paths
             ])
             for chunks in pdf_results:
                 self._docs.extend(chunks)
 
         if image_paths:
             img_results = await asyncio.gather(*[
-                self._image_loader.load(path) for path in image_paths
+                image_loader.load(path) for path in image_paths
             ])
             for chunks in img_results:
                 self._docs.extend(chunks)
@@ -212,6 +215,9 @@ class KnowledgeBaseTool(BaseTool):
 
     def _build_index(self):
         """建两路索引：Qdrant 稠密向量 + rank-bm25 稀疏索引（都用 searchable_text）。"""
+        from qdrant_client.models import Distance, VectorParams, PointStruct
+        from rank_bm25 import BM25Okapi
+
         # 稠密：每次重建 Qdrant 集合（按 embedding 维度 + cosine 距离）
         self._qdrant.recreate_collection(
             collection_name=self.collection,
@@ -385,6 +391,7 @@ class KnowledgeBaseTool(BaseTool):
         #    CPU 密集（每对一次前向），放线程池避免阻塞事件循环。
         #    activation_fn 显式传 Sigmoid：ST 5.x 的 predict 默认输出 raw logits，
         #    sigmoid 后才是 0~1 相关性分数（对排序无影响，但阈值判断必须有确定量纲）。
+        import torch
         pairs = [(query, self._index_text(self._docs[i])) for i in ranked]
         with probes.step("rerank"):
             scores = await asyncio.to_thread(

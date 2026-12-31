@@ -2,9 +2,11 @@
 # 统一读取所有配置——整个项目只从这里拿配置，修改 .env 立刻生效。
 
 from pydantic import Field
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+
     # LLM Provider 选择
     llm_provider: str = "anthropic"
 
@@ -44,9 +46,14 @@ class Settings(BaseSettings):
     # 可观测性：OpenTelemetry 链路追踪导出地址（Jaeger/Tempo 等），不填则不导出
     otel_exporter_otlp_endpoint: str = ""
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
+    # 18.1.5 API 访问控制与 CORS 收敛
+    require_auth: bool = False
+    api_token: str = ""
+    allowed_origins: str = "http://localhost:3000,http://localhost:8002,http://127.0.0.1:8002,http://127.0.0.1:1420"
+
+    # 18.2.10 请求级执行预算（0 表示不启用全局硬上限；仓库任务单独传入 TaskCard/Budget）
+    request_max_tokens: int = Field(default=0, ge=0)
+    request_max_tasks: int = Field(default=0, ge=0)
 
     # 视觉调用专用的 Provider/模型（可选）。
     # 留空时回退到对话用的 llm_provider/对应模型，见 providers/router.py 的 get_vision_provider()。

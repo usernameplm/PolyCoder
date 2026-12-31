@@ -54,9 +54,12 @@ async def main():
             print("Agent：", end="", flush=True)
             async with meter.observe("cli"):
                 result = await _coordinator.run(question)
-                if not result.text.strip():
+                if not result.text.strip() and getattr(result, "outcome", None) is None:
                     meter.partial()
             print(result.text)
+            if (outcome := getattr(result, "outcome", None)) is not None and outcome.overall_status != "completed":
+                reason = f"（{outcome.error.message}）" if outcome.error else ""
+                print(f"  [状态] {outcome.overall_status} | 验证：{outcome.verification}{reason}")
 
             # 累计 Token 用量
             total_input  += result.input_tokens

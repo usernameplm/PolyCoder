@@ -195,10 +195,16 @@ class MessageHandler:
         try:
             async with meter.observe("feishu"):
                 result = await self._coordinator.run(text, session_id=session_key)
-                if not result.text.strip():
+                if not result.text.strip() and getattr(result, "outcome", None) is None:
                     meter.partial()
+            reply_md = result.text
+            if (outcome := getattr(result, "outcome", None)) is not None and outcome.overall_status != "completed":
+                status_line = f"\n\n> 状态：`{outcome.overall_status}` · 验证：`{outcome.verification}`"
+                if outcome.error and outcome.error.message not in reply_md:
+                    status_line += f" · {outcome.error.message}"
+                reply_md = f"{reply_md}{status_line}" if reply_md else status_line.strip()
             # Agent 回复常含 Markdown（代码块、加粗、列表），用卡片发送才能正确渲染
-            await self.client.send_markdown(receive_id, result.text, id_type=receive_id_type)
+            await self.client.send_markdown(receive_id, reply_md, id_type=receive_id_type)
         except Exception as e:
             await self.client.send_text(receive_id, f"处理时遇到错误，请稍后重试。", id_type=receive_id_type)
             logger.error("feishu_handle_message_failed", session_id=session_key, error=str(e))

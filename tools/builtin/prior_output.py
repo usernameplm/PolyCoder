@@ -1,4 +1,5 @@
 """分页读取当前任务被压缩的前置产出；实例只注册在本次 SubAgent.run 中。"""
+from coordinator.results import TaskError, ToolOutcome
 from tools.base import BaseTool
 from pc_monitor import probes
 
@@ -36,21 +37,31 @@ class GetPriorOutputTool(BaseTool):
             "required": ["task_id"],
         }
 
-    async def execute(self, inputs: dict) -> str:
+    async def execute_outcome(self, inputs: dict) -> ToolOutcome:
         task_id = inputs.get("task_id")
         if not isinstance(task_id, str) or task_id not in self._outputs:
-            return probes.tool_error(f"错误：没有任务 '{task_id}' 的产出。可读取的任务：{list(self._outputs)}", "invalid")
+            msg = probes.tool_error(f"错误：没有任务 '{task_id}' 的产出。可读取的任务：{list(self._outputs)}", "invalid")
+            return ToolOutcome(content=msg, error=TaskError("invalid_arguments", msg))
 
         text = self._outputs[task_id]
+        raw_offset = inputs.get("offset", 0)
+        raw_limit = inputs.get("limit", 4000)
+        if isinstance(raw_offset, bool) or isinstance(raw_limit, bool):
+            msg = probes.tool_error("错误：offset 和 limit 必须是整数。", "invalid")
+            return ToolOutcome(content=msg, error=TaskError("invalid_arguments", msg))
         try:
-            offset = min(len(text), max(0, int(inputs.get("offset", 0))))
-            limit = min(_MAX_LIMIT, max(1, int(inputs.get("limit", 4000))))
+            offset = min(len(text), max(0, int(raw_offset)))
+            limit = min(_MAX_LIMIT, max(1, int(raw_limit)))
         except (TypeError, ValueError, OverflowError):
-            return probes.tool_error("错误：offset 和 limit 必须是整数。", "invalid")
+            msg = probes.tool_error("错误：offset 和 limit 必须是整数。", "invalid")
+            return ToolOutcome(content=msg, error=TaskError("invalid_arguments", msg))
 
         end = min(offset + limit, len(text))
         if end < len(text):
             status = f"共 {len(text)} 字；继续读取请把 offset 设为 {end}"
         else:
             status = "已到结尾"
-        return f"{text[offset:end]}\n\n（已显示第 {offset}–{end} 字，{status}）"
+        return ToolOutcome(content=f"{text[offset:end]}\n\n（已显示第 {offset}–{end} 字，{status}）")
+
+    async def execute(self, inputs: dict) -> str:
+        return (await self.execute_outcome(inputs)).content

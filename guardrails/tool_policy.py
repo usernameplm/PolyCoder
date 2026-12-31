@@ -1,9 +1,12 @@
+from contextvars import ContextVar
 from dataclasses import dataclass
 from fnmatch import fnmatch
 
 from .redaction import find_high_risk_secrets
 
 ALWAYS_ALLOWED = frozenset({"get_skill_guide", "get_prior_output"})
+REPO_EDIT_TOOLS = frozenset({"apply_edit", "create_file", "delete_file"})
+repo_workspace_active: ContextVar[bool] = ContextVar("repo_workspace_active", default=False)
 
 
 @dataclass(frozen=True)
@@ -13,11 +16,17 @@ class AgentToolRule:
 
 
 DEFAULT_POLICY: dict[str, AgentToolRule] = {
-    "code_writer": AgentToolRule(frozenset({"read_file", "run_python", "write_file"})),
-    "code_reviewer": AgentToolRule(frozenset({"read_file", "search_code"})),
-    "debugger": AgentToolRule(frozenset({"read_file", "run_python", "search_code", "write_file"})),
+    "code_writer": AgentToolRule(
+        frozenset({"read_file", "list_dir", "search_code", "run_python", "write_file"})
+    ),
+    "code_reviewer": AgentToolRule(
+        frozenset({"read_file", "list_dir", "search_code"})
+    ),
+    "debugger": AgentToolRule(
+        frozenset({"read_file", "list_dir", "search_code", "run_python", "write_file"})
+    ),
     "test_writer": AgentToolRule(
-        frozenset({"read_file", "run_python", "write_file"}),
+        frozenset({"read_file", "list_dir", "search_code", "run_python", "write_file"}),
         write_patterns=("tests/*", "test_*.py", "*/test_*.py", "*_test.py", "*/*_test.py"),
     ),
     "knowledge_agent": AgentToolRule(frozenset({"search_knowledge_base"})),
@@ -38,8 +47,9 @@ def check_tool_call(
 ) -> PolicyDecision:
     policy = DEFAULT_POLICY if policy is None else policy
 
-    if tool_name == "write_file":
-        secrets = find_high_risk_secrets(str(tool_input.get("content", "")))
+    if tool_name in {"write_file", "create_file", "apply_edit"}:
+        body_key = "new_text" if tool_name == "apply_edit" else "content"
+        secrets = find_high_risk_secrets(str(tool_input.get(body_key, "")))
         if secrets:
             return PolicyDecision(
                 False,
@@ -59,6 +69,18 @@ def check_tool_call(
     rule = policy.get(agent_name)
     if rule is None:
         return PolicyDecision(True, "policy_missing")
+
+    # 独立 Git worktree 仓库任务（18.3）允许有写权限的角色调用版本化局部编辑工具。
+    if tool_name in REPO_EDIT_TOOLS and repo_workspace_active.get() and "write_file" in rule.tools:
+        if rule.write_patterns:
+            path = str(tool_input.get("path", "")).replace("\\", "/").lstrip("./")
+            if not any(fnmatch(path, pattern) for pattern in rule.write_patterns):
+                return PolicyDecision(
+                    False,
+                    f"子 Agent '{agent_name}' 只能编辑 {list(rule.write_patterns)}，拒绝编辑 '{path}'",
+                )
+        return PolicyDecision(True)
+
     if tool_name not in rule.tools:
         return PolicyDecision(
             False,
