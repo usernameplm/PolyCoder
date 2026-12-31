@@ -12,6 +12,8 @@ workspace/*
 !workspace/manager.py
 .polycoder-worktrees*/
 .pytest-tmp/
+checkpoints/
+evaluation/results/
 logs/
 qdrant_storage/
 apps/desktop/node_modules/

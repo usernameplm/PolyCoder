@@ -4,12 +4,29 @@ const BASE = "http://127.0.0.1:8016/desktop/v1";
 export type Entry = { file_id: string; path: string };
 export type Doc = Entry & { version: string; content: string };
 export type Workspace = {
-  name: string; workspace_id: string; mode: "mock" | "live"; files: Entry[]; truncated: boolean;
+  name: string; workspace_id: string; mode: "mock" | "live";
+  is_git_repo?: boolean; files: Entry[]; truncated: boolean;
 };
 export type State = "running" | "done" | "review" | "applied" | "rejected" | "undone" | "failed" | "cancelled";
+export type VerificationState = "not_required" | "unverified" | "passed" | "failed" | "infra_error";
+export type ApprovalState = "not_required" | "pending" | "accepted" | "rejected" | "stale";
+
+export type TestReportSummary = {
+  report_id: string;
+  patch_id: string;
+  base_commit: string;
+  command: string;
+  exit_code: number | null;
+  f2p_passed: boolean;
+  p2p_passed: boolean;
+  is_acceptable: boolean;
+  fail_to_pass: string[];
+  pass_to_pass: string[];
+};
+
 export type Summary = {
   run_id: string; session_id: string; file_id: string; path: string;
-  started_at: string; question: string; status: State;
+  started_at: string; question: string; status: State; is_repo_run?: boolean;
 };
 export type Step = { id: string; agent: string; depends_on: string[]; state: string };
 export type Log = {
@@ -22,11 +39,26 @@ export type Run = Summary & {
   usage: { input_tokens?: number; output_tokens?: number; turns?: number;
            estimated_cost_usd?: number; failure_counts?: Record<string, number> };
   proposal: { before: string; after: string; proposal_version: string } | null;
+  verification?: VerificationState;
+  approval?: ApprovalState;
+  patch_id?: string | null;
+  changed_files?: string[];
+  unified_diff?: string | null;
+  test_report?: TestReportSummary | null;
+  checkpoint_id?: string | null;
+  recovery_count?: number;
 };
 export type Start = {
   request_id: string; session_id: string; question: string; file_id: string; base_version: string;
   allow_model: boolean;
 };
+export type RepoStart = {
+  request_id: string; session_id: string; question: string;
+  approved_paths: string[]; official_test_paths: string[];
+  test_command: string; fail_to_pass: string[]; pass_to_pass: string[];
+  base_commit?: string; run_mode?: "single_agent" | "dag"; allow_model: boolean;
+};
+export type RepoInfo = { is_git_repo: boolean; base_commit: string; dirty_files: string[] };
 
 export class ApiError extends Error {
   constructor(public status: number, detail: string) { super(`${status} · ${detail}`); }
@@ -54,7 +86,11 @@ export function client(token: string) {
     return response;
   }
   async function json<T>(path: string, method = "GET", data?: unknown, signal?: AbortSignal): Promise<T> {
-    const response = await request(path, { method, body: JSON.stringify(data), signal: signal ?? AbortSignal.timeout(12000) });
+    const response = await request(path, {
+      method,
+      body: data !== undefined ? JSON.stringify(data) : undefined,
+      signal: signal ?? AbortSignal.timeout(12000),
+    });
     return response.json();
   }
 
@@ -120,6 +156,11 @@ export function client(token: string) {
     decide: (s: Run, action: "accept" | "reject" | "undo") =>
       json<Run>(`/runs/${s.run_id}/decision`, "POST",
         { action, proposal_version: s.proposal!.proposal_version }),
+    repoInfo: () => json<RepoInfo>("/repo/info"),
+    startRepo: (input: RepoStart) => json<Summary>("/repo/runs", "POST", input),
+    decideRepo: (s: Run, action: "accept" | "reject") =>
+      json<Run>(`/repo/runs/${s.run_id}/decision`, "POST", { action, patch_id: s.patch_id! }),
+    resumeRepo: (id: string) => json<Run>(`/repo/runs/${id}/resume`, "POST"),
     watch,
   };
 }

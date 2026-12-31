@@ -110,7 +110,9 @@ export default function Workbench({ api, ws, theme, brand, switcher, disconnect 
   async function inspect(id: string) {
     if (dirty.size) return;
     const next = await api.run(id);
-    install(await api.read(next.file_id));
+    if (!next.is_repo_run && next.file_id && ws.files.some(f => f.file_id === next.file_id)) {
+      install(await api.read(next.file_id));
+    }
     setRun(next);
     if (!wide.matches) showSidebar(false);
   }
@@ -143,6 +145,29 @@ export default function Workbench({ api, ws, theme, brand, switcher, disconnect 
         if (err instanceof ApiError && err.status === 409) await inspect(run.run_id);
         throw err;
       }
+    });
+  }
+
+  function decideRepo(action: "accept" | "reject") {
+    if (!run || !run.is_repo_run || !run.patch_id || dirty.size || locked) return;
+    void act(async () => {
+      try {
+        const result = await api.decideRepo(run, action);
+        setRun(result);
+        if (action === "accept" && active) {
+          install(await api.read(active));
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) await inspect(run.run_id);
+        throw err;
+      }
+    });
+  }
+  function resumeRepo() {
+    if (!run || !run.is_repo_run || !run.checkpoint_id || dirty.size || locked) return;
+    void act(async () => {
+      const result = await api.resumeRepo(run.run_id);
+      setRun(result);
     });
   }
 
@@ -226,6 +251,7 @@ export default function Workbench({ api, ws, theme, brand, switcher, disconnect 
       </section>
       <AgentPanel mode={ws.mode} run={run} file={file} dirty={!!dirty.size} busy={busy}
         start={start} reset={() => setRun(null)}
+        decideRepo={decideRepo} resumeRepo={resumeRepo}
         stop={() => { if (run) void act(async () => setRun(await api.cancel(run.run_id))); }} />
     </main>
     <footer className="statusbar">

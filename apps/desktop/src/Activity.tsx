@@ -20,7 +20,7 @@ const states: Record<string, string> = {
 };
 const actions: Record<string, string> = {
   "run.started": "开始执行", "plan.created": "生成计划", "plan.replaced": "局部重规划",
-  "tool.called": "调用工具", "check.passed": "检查通过", "run.review": "等待审阅",
+  "tool.called": "调用工具", "check.passed": "语法通过(未测)", "test.passed": "独立测试通过", "run.review": "等待审阅",
   "run.done": "只读完成", "run.cancelled": "已取消", "run.failed": "任务失败",
   "run.applied": "已写入", "run.rejected": "已拒绝", "run.undone": "已撤销",
 };

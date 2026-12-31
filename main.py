@@ -534,6 +534,25 @@ async def get_repo_run(request_id: str) -> dict:
     return archived.to_dict()
 
 
+@app.post("/repo/runs/{request_id}/resume", dependencies=[Depends(require_auth)])
+async def resume_repo_run(request_id: str) -> dict:
+    from coordinator.repo_pipeline import ResumeBlockedError, get_repo_runner
+    from workspace.manager import WorkspaceError
+
+    try:
+        safe_id = validate_session_id(request_id)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        archived = await get_repo_runner().resume(safe_id)
+        return archived.to_dict()
+    except ResumeBlockedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except (ValueError, WorkspaceError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.post("/repo/runs/{request_id}/decision", dependencies=[Depends(require_auth)])
 async def decide_repo_run(request_id: str, body: RepoDecisionRequest) -> dict:
     from coordinator.repo_pipeline import StalePatchError, get_repo_runner

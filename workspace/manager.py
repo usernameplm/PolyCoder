@@ -86,6 +86,10 @@ class WorkspaceManager:
     def get_base_commit(self) -> str:
         return self._run("rev-parse", "HEAD").strip()
 
+    def resolve_commit(self, ref: str | None = None) -> str:
+        target = ref or "HEAD"
+        return self._run("rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}").strip()
+
     def get_dirty_files(self) -> list[str]:
         """检查原始仓库是否存在未提交变更（只读提示，不 stash、不清除）。"""
         out = self._run("status", "--porcelain=v1", "-z")

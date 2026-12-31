@@ -1,12 +1,11 @@
 # tools/builtin/apply_edit.py
 """
-带版本前置检查与路径所有权控制的局部编辑工具集（18.3.6）。
+带版本前置检查、路径所有权控制与两阶段幂等审计的局部编辑工具集（18.3.6 & 19.2.4–19.2.5）。
 
-仅在 18.3 的独立 Git worktree 会话（WorkspaceEditSession）内启用：
-  - apply_edit(path, expected_version, old_text, new_text)：核对版本 + 唯一命中替换，无关行原样保留
-  - create_file(path, content)：显式新建不存在的文件，禁止覆盖已有文件
-  - delete_file(path, expected_version)：核对版本后显式删除文件
-任何写操作成功都会记录净变更文件并立即使旧测试结果失效。
+仅在独立 Git worktree 会话（WorkspaceEditSession）内启用：
+  - apply_edit(path, expected_version, old_text, new_text)
+  - create_file(path, content)
+  - delete_file(path, expected_version)
 """
 from __future__ import annotations
 
@@ -17,6 +16,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+from coordinator.idempotency import IdempotencyStore
 from coordinator.results import TaskError, ToolOutcome
 from core.validation import ValidationError, validate_relative_path
 from pc_monitor import probes
@@ -51,7 +51,7 @@ def _atomic_write_utf8(target: Path, content: str) -> str:
 
 
 class WorkspaceEditSession:
-    """绑定单个隔离 worktree 的单写入者编辑会话。"""
+    """绑定单个隔离 worktree 的单写入者编辑会话（支持幂等去重与故障注入演练）。"""
 
     def __init__(
         self,
@@ -61,14 +61,46 @@ class WorkspaceEditSession:
         approval_scope: ApprovalScope,
         *,
         on_mutated: Callable[[], None] | None = None,
+        idempotency_store: IdempotencyStore | None = None,
+        request_id: str = "",
+        task_id: str = "patch_impl",
+        plan_version: int = 1,
+        fault_injector: Callable[[str], None] | None = None,
+        initial_touched_paths: set[str] | None = None,
     ):
         self.manager = manager
         self.workspace = workspace
         self.owned_paths = list(owned_paths)
         self.approval_scope = approval_scope
         self.write_lock = asyncio.Lock()
-        self._touched_paths: set[str] = set()
+        self._touched_paths: set[str] = set(initial_touched_paths or ())
         self._on_mutated = on_mutated
+        self.idempotency_store = idempotency_store
+        self.request_id = request_id
+        self.task_id = task_id
+        self.plan_version = plan_version
+        self._fault_injector = fault_injector
+        self.duplicate_tool_calls: int = 0
+        self._effect_seq: dict[str, int] = {}
+
+    def bind_task(self, task_id: str, plan_version: int = 1) -> None:
+        self.task_id = task_id
+        self.plan_version = plan_version
+
+    def _make_idem_key(self, tool_name: str, rel_path: str, base_anchor: str, args: dict) -> str | None:
+        if self.idempotency_store is None or not self.request_id:
+            return None
+        # 以 (tool_name, rel_path, 前置文件版本锚点) 作为稳定 effect_id：
+        # 崩溃后对同一前置版本的重试会命中同一 key；正常进入下一版本后的新编辑拥有不同锚点不会误去重。
+        effect_id = f"{tool_name}:{rel_path}:{base_anchor}"
+        return self.idempotency_store.make_key(
+            self.request_id,
+            self.task_id,
+            tool_name,
+            args,
+            self.plan_version,
+            effect_id,
+        )
 
     def check_target(self, raw_path: str) -> tuple[str, Path]:
         rel = validate_relative_path(raw_path).as_posix()
@@ -85,8 +117,12 @@ class WorkspaceEditSession:
         if self._on_mutated is not None:
             self._on_mutated()
 
+    def trigger_fault(self, point: str) -> None:
+        if self._fault_injector is not None:
+            self._fault_injector(point)
+
     def net_changed_files(self) -> set[str]:
-        """返回相对 base_commit 实际发生净变更的文件集合（若改后又还原，自动剔除）。"""
+        """返回相对 base_commit 实际发生净变更的文件集合。"""
         actual = set(self.manager.get_changed_files(self.workspace))
         return actual & self._touched_paths if actual <= self._touched_paths else actual
 
@@ -155,6 +191,14 @@ class ApplyEditTool(BaseTool):
                 msg = probes.tool_error(f"错误：{exc}", "error")
                 return ToolOutcome(content=msg, error=TaskError("scope_violation", str(exc)))
 
+            exp_ver = expected_version.strip()
+            idem_key = self._session._make_idem_key(self.name, rel, exp_ver, inputs)
+            if idem_key and self._session.idempotency_store and self._session.idempotency_store.is_committed(idem_key):
+                self._session.duplicate_tool_calls += 1
+                self._session.record_mutation(rel)
+                cur_ver = _sha256_bytes(target.read_bytes()) if target.is_file() else ""
+                return ToolOutcome(content=f"已复用幂等提交记录：{rel}（version={cur_ver}，未重复写盘）")
+
             if not target.exists() or not target.is_file():
                 msg = probes.tool_error(f"错误：文件不存在：{rel}（新建文件请使用 create_file）", "error")
                 return ToolOutcome(content=msg, error=TaskError("not_found", msg))
@@ -169,9 +213,9 @@ class ApplyEditTool(BaseTool):
                 return ToolOutcome(content=msg, error=TaskError("unreadable_file", msg))
 
             actual_version = _sha256_bytes(raw_bytes)
-            if actual_version != expected_version.strip():
+            if actual_version != exp_ver:
                 msg = probes.tool_error(
-                    f"错误：文件版本冲突（期望 {expected_version[:16]}…，当前实际 {actual_version}），请重新调用 read_file 读取后再编辑",
+                    f"错误：文件版本冲突（期望 {exp_ver[:16]}…，当前实际 {actual_version}），请重新调用 read_file 读取后再编辑",
                     "error",
                 )
                 return ToolOutcome(content=msg, error=TaskError("version_conflict", msg, retryable=True))
@@ -188,6 +232,17 @@ class ApplyEditTool(BaseTool):
                 return ToolOutcome(content=msg, error=TaskError("ambiguous_match", msg, retryable=True))
 
             updated_text = current_text.replace(old_text, new_text, 1)
+            expected_post = _sha256_bytes(updated_text.encode("utf-8"))
+            if idem_key and self._session.idempotency_store:
+                self._session.idempotency_store.mark_pending(
+                    idem_key,
+                    self.name,
+                    inputs,
+                    path=rel,
+                    pre_version=actual_version,
+                    expected_post_version=expected_post,
+                )
+
             try:
                 new_version = _atomic_write_utf8(target, updated_text)
             except (OSError, ValueError) as exc:
@@ -195,9 +250,19 @@ class ApplyEditTool(BaseTool):
                 return ToolOutcome(content=msg, error=TaskError("write_failed", str(exc)))
 
             self._session.record_mutation(rel)
-            return ToolOutcome(
-                content=f"已局部更新 {rel}（新 version={new_version}）"
-            )
+            # 故障演练注入点：写文件已落盘，尚未标记 committed / 尚未写任务完成检查点
+            self._session.trigger_fault("after_file_write")
+
+            if idem_key and self._session.idempotency_store:
+                self._session.idempotency_store.mark_committed(
+                    idem_key,
+                    self.name,
+                    inputs,
+                    result_ref=new_version,
+                    path=rel,
+                    expected_post_version=new_version,
+                )
+            return ToolOutcome(content=f"已局部更新 {rel}（新 version={new_version}）")
 
     async def execute(self, inputs: dict) -> str:
         return (await self.execute_outcome(inputs)).content
@@ -241,9 +306,27 @@ class CreateFileTool(BaseTool):
                 msg = probes.tool_error(f"错误：{exc}", "error")
                 return ToolOutcome(content=msg, error=TaskError("scope_violation", str(exc)))
 
+            idem_key = self._session._make_idem_key(self.name, rel, "<absent>", inputs)
+            if idem_key and self._session.idempotency_store and self._session.idempotency_store.is_committed(idem_key):
+                self._session.duplicate_tool_calls += 1
+                self._session.record_mutation(rel)
+                cur_ver = _sha256_bytes(target.read_bytes()) if target.is_file() else ""
+                return ToolOutcome(content=f"已复用幂等创建记录：{rel}（version={cur_ver}，未重复写盘）")
+
             if target.exists():
                 msg = probes.tool_error(f"错误：文件 {rel} 已存在，修改已有文件必须使用 apply_edit", "error")
                 return ToolOutcome(content=msg, error=TaskError("already_exists", msg))
+
+            expected_post = _sha256_bytes(content.encode("utf-8"))
+            if idem_key and self._session.idempotency_store:
+                self._session.idempotency_store.mark_pending(
+                    idem_key,
+                    self.name,
+                    inputs,
+                    path=rel,
+                    pre_version="<absent>",
+                    expected_post_version=expected_post,
+                )
 
             try:
                 new_version = _atomic_write_utf8(target, content)
@@ -252,6 +335,17 @@ class CreateFileTool(BaseTool):
                 return ToolOutcome(content=msg, error=TaskError("write_failed", str(exc)))
 
             self._session.record_mutation(rel)
+            self._session.trigger_fault("after_file_write")
+
+            if idem_key and self._session.idempotency_store:
+                self._session.idempotency_store.mark_committed(
+                    idem_key,
+                    self.name,
+                    inputs,
+                    result_ref=new_version,
+                    path=rel,
+                    expected_post_version=new_version,
+                )
             return ToolOutcome(content=f"已创建新文件 {rel}（version={new_version}）")
 
     async def execute(self, inputs: dict) -> str:
@@ -296,17 +390,45 @@ class DeleteFileTool(BaseTool):
                 msg = probes.tool_error(f"错误：{exc}", "error")
                 return ToolOutcome(content=msg, error=TaskError("scope_violation", str(exc)))
 
+            exp_ver = expected_version.strip()
+            idem_key = self._session._make_idem_key(self.name, rel, exp_ver, inputs)
+            if idem_key and self._session.idempotency_store and self._session.idempotency_store.is_committed(idem_key):
+                self._session.duplicate_tool_calls += 1
+                self._session.record_mutation(rel)
+                return ToolOutcome(content=f"已复用幂等删除记录：{rel}")
+
             if not target.exists() or not target.is_file():
                 msg = probes.tool_error(f"错误：文件不存在：{rel}", "error")
                 return ToolOutcome(content=msg, error=TaskError("not_found", msg))
 
             actual_version = _sha256_bytes(target.read_bytes())
-            if actual_version != expected_version.strip():
+            if actual_version != exp_ver:
                 msg = probes.tool_error(f"错误：删除前版本冲突（实际 {actual_version}）", "error")
                 return ToolOutcome(content=msg, error=TaskError("version_conflict", msg, retryable=True))
 
+            if idem_key and self._session.idempotency_store:
+                self._session.idempotency_store.mark_pending(
+                    idem_key,
+                    self.name,
+                    inputs,
+                    path=rel,
+                    pre_version=actual_version,
+                    expected_post_version="<absent>",
+                )
+
             target.unlink()
             self._session.record_mutation(rel)
+            self._session.trigger_fault("after_file_write")
+
+            if idem_key and self._session.idempotency_store:
+                self._session.idempotency_store.mark_committed(
+                    idem_key,
+                    self.name,
+                    inputs,
+                    result_ref="<absent>",
+                    path=rel,
+                    expected_post_version="<absent>",
+                )
             return ToolOutcome(content=f"已删除文件 {rel}")
 
     async def execute(self, inputs: dict) -> str:

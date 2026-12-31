@@ -9,12 +9,12 @@ from typing import Literal
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .files import Files
 from .monitor import install_monitor
-from .runs import Run, RunInput, execute
+from .runs import RepoRunInput, Run, RunInput, apply_archived_repo_run, execute, execute_repo
 
 
 class Save(BaseModel):
@@ -29,7 +29,19 @@ class Decision(BaseModel):
     proposal_version: str
 
 
-def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -> FastAPI:
+class RepoDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["accept", "reject"]
+    patch_id: str = Field(min_length=1, max_length=128)
+
+
+def create_app(
+    root: Path,
+    token: str,
+    mode: Literal["mock", "live"] = "mock",
+    *,
+    repo_runner=None,
+) -> FastAPI:
     if (
         len(token) < 32
         or not token.isascii()
@@ -41,6 +53,17 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
     files = Files(root)
     jobs: dict[str, Run] = {}
     writes = asyncio.Lock()
+    _lazy_repo_runner = repo_runner
+
+    def get_active_repo_runner():
+        nonlocal _lazy_repo_runner
+        if _lazy_repo_runner is None:
+            from coordinator.repo_pipeline import RepoTaskRunner
+
+            _lazy_repo_runner = RepoTaskRunner(
+                archive_dir=files.root.parent / f".polycoder-desktop-state-{files.root.name}"
+            )
+        return _lazy_repo_runner
 
     @asynccontextmanager
     async def lifespan(app):
@@ -83,7 +106,13 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
 
     def snap(run: Run) -> dict:
         stale = False
-        if run.status == "review":
+        if run.is_repo_run:
+            if run.status == "review" and _lazy_repo_runner is not None:
+                archived = _lazy_repo_runner.get_run(run.id)
+                if archived is not None and archived.outcome.approval == "stale":
+                    stale = True
+                    run.repo_approval = "stale"
+        elif run.status == "review":
             try:
                 stale = files.read(run.req.file_id)["version"] != run.req.base_version
             except HTTPException:
@@ -92,10 +121,12 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
 
     @api.get("/workspace")
     async def workspace():
+        is_git = (files.root / ".git").exists()
         return {
             "workspace_id": files.workspace_id,
             "name": files.root.name,
             "mode": mode,
+            "is_git_repo": is_git,
             "files": files.listing(),
             "truncated": files.truncated,
         }
@@ -195,7 +226,118 @@ def create_app(root: Path, token: str, mode: Literal["mock", "live"] = "mock") -
             run.finish(target, run.output)
             return snap(run)
 
-    install_monitor(api, token)  # 继承配对认证，再校验独立的只读权限
+    # ── 19.2.7–19.2.9 仓库级多文件补丁、独立验证报告、恢复与整批审批接口 ──
+
+    @api.get("/repo/info")
+    async def repo_info():
+        from workspace.manager import WorkspaceError, WorkspaceManager
+
+        try:
+            mgr = WorkspaceManager(files.root)
+            return {
+                "is_git_repo": True,
+                "base_commit": mgr.get_base_commit(),
+                "dirty_files": mgr.get_dirty_files(),
+            }
+        except WorkspaceError:
+            return {"is_git_repo": False, "base_commit": "", "dirty_files": []}
+
+    @api.post("/repo/runs", status_code=202)
+    async def start_repo_run(req: RepoRunInput):
+        key = str(req.request_id)
+        if key in jobs:
+            if jobs[key].req != req:
+                raise HTTPException(409, "相同 request_id 对应不同请求")
+            return jobs[key].summary()
+        if mode == "live" and not req.allow_model:
+            raise HTTPException(403, "仓库任务需要明确授权模型读取授权目录和需求")
+        if len(jobs) >= 32:
+            raise HTTPException(429, "运行历史已满；处理完待审批修改后重启桌面服务")
+        if any(r.status == "running" or (r.worker and not r.worker.done()) for r in jobs.values()):
+            raise HTTPException(409, "单用户版一次只执行一个请求")
+        if not req.question.strip():
+            raise HTTPException(422, "问题不能为空")
+        if not (files.root / ".git").exists():
+            raise HTTPException(400, "当前项目不是 Git 仓库，无法创建独立 worktree")
+
+        runner = get_active_repo_runner()
+        run = jobs[key] = Run(req, {"path": files.root.name, "content": ""}, is_repo_run=True)
+        run.worker = asyncio.create_task(execute_repo(run, req, files.root, runner))
+        return run.summary()
+
+    @api.post("/repo/runs/{run_id}/decision")
+    async def decide_repo(run_id: str, body: RepoDecision):
+        nonlocal files
+        from coordinator.repo_pipeline import StalePatchError
+        from workspace.manager import WorkspaceError
+
+        async with writes:
+            run = find(run_id)
+            if not run.is_repo_run or run.repo_patch is None:
+                raise HTTPException(409, "该运行不包含仓库级多文件补丁")
+            target = "applied" if body.action == "accept" else "rejected"
+            if run.status == target:
+                return snap(run)
+            if run.status != "review":
+                raise HTTPException(409, "当前状态不允许这一操作")
+
+            runner = get_active_repo_runner()
+            try:
+                archived = runner.decide(run_id, patch_id=body.patch_id, action=body.action)
+            except StalePatchError as exc:
+                run.repo_approval = "stale"
+                raise HTTPException(409, str(exc)) from exc
+            except (KeyError, ValueError, WorkspaceError) as exc:
+                raise HTTPException(409, str(exc)) from exc
+
+            run.repo_approval = archived.outcome.approval
+            run.checkpoint_id = archived.checkpoint_id or run.checkpoint_id
+            if body.action == "accept":
+                # 刷新文件索引，让补丁新增的 src/ 或 tests/ 文件立即在工作台可见
+                files = Files(files.root)
+            run.finish(target, run.output)
+            return snap(run)
+
+    @api.post("/repo/runs/{run_id}/resume")
+    async def resume_repo(run_id: str):
+        from coordinator.repo_pipeline import ResumeBlockedError
+        from workspace.manager import WorkspaceError
+
+        async with writes:
+            if any(r.status == "running" or (r.worker and not r.worker.done()) for r in jobs.values()):
+                raise HTTPException(409, "当前已有运行中的任务")
+            runner = get_active_repo_runner()
+            run = jobs.get(run_id)
+            try:
+                archived = await runner.resume(run_id)
+            except ResumeBlockedError as exc:
+                if run is not None:
+                    run.status = "failed"
+                    run.output = str(exc)
+                raise HTTPException(409, str(exc)) from exc
+            except (ValueError, WorkspaceError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+
+            if run is None:
+                from uuid import UUID
+
+                dummy_req = RepoRunInput(
+                    request_id=UUID(run_id),
+                    session_id=UUID(int=0),
+                    question=archived.task_cards[-1].input if archived.task_cards else "恢复运行",
+                    approved_paths=archived.approval_scope.approved_paths or ["src/"],
+                    official_test_paths=["tests/acceptance"],
+                    test_command=archived.test_report.command if archived.test_report else "pytest",
+                    fail_to_pass=archived.test_report.fail_to_pass if archived.test_report else ["f2p"],
+                    pass_to_pass=archived.test_report.pass_to_pass if archived.test_report else ["p2p"],
+                    allow_model=True,
+                )
+                run = jobs[run_id] = Run(dummy_req, {"path": files.root.name, "content": ""}, is_repo_run=True)
+
+            apply_archived_repo_run(run, archived)
+            return snap(run)
+
+    install_monitor(api, token)
     app.include_router(api)
     return app
 

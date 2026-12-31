@@ -285,6 +285,25 @@ svg.ts, svg.css, .tree button > svg.ts, .tree button > svg.css { color: #9180dc;
 .cost dd { text-align: right; font-variant-numeric: tabular-nums; }
 .failure { display: contents; color: var(--warn); }
 
+.repo-card {
+  margin-top: 16px; padding: 12px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--surface); display: flex; flex-direction: column; gap: 8px;
+}
+.repo-card.ok-card { border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); }
+.repo-card.ok-card > h3 { color: var(--ok); }
+.repo-card.bad-card { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+.repo-card.bad-card > h3 { color: var(--bad); }
+.meta-grid { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; font-size: 12px; }
+.meta-grid dt { color: var(--muted); }
+.meta-grid dd { text-align: right; overflow-wrap: anywhere; }
+.changed-files { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.diff-details { font-size: 12px; color: var(--muted); }
+.diff-preview {
+  margin-top: 6px; padding: 8px; max-height: 180px; overflow: auto;
+  border-radius: 6px; background: var(--bg); color: var(--ink); font: 11px/1.5 var(--mono);
+}
+.repo-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+
 @media (max-width: 1059px) {
   .app { --panel: 312px; }
   .explorer { position: fixed; top: 52px; bottom: 0; left: 0; width: min(290px, 85vw); z-index: 21; }
